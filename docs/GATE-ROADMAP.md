@@ -1,6 +1,6 @@
 # Mk compiler gate roadmap
 
-**Approved.** G0 through G8 passed on 2026-12-28. G9 is next.
+**Approved.** G0 through G8.1 passed on 2026-12-28. G9 is next.
 
 Amended the same day: the product is a compiler written in Mk. The earlier draft, which set the product language to Go, is replaced by section 4.
 
@@ -257,7 +257,8 @@ Status values: `pending`, `active`, `passed`, `blocked`, `closed`.
 | G5 Acceptance ledger | passed | `docs/ACCEPTANCE.md`, `docs/CONTRACTS.md` |
 | G6 Load and lex | passed | `src/load`, `src/lex`, ledger rows for that slice |
 | G7 Parse | passed | `evidence/G7-parse.txt`, ledger rows for the parse slice |
-| G8 Names and types | passed | `src/resolve`, `src/check`, ledger rows for the names and types slice |
+| G8 Names and types | passed | `src/resolve`, `src/check`, `evidence/G8-check.txt`, ledger rows for the names and types slice |
+| G8.1 Cleanup and pre-G9 IR refactor | passed | `src/diag`, enum `lex.Kind` + `load.Span`/`SourceFile`, arena-indexed `Ast`/`Resolution`/`TypeTable`/`TypedFile`, `resolve -> check` order, `evidence/G8.1-ir-refactor.txt` |
 | G9 MIR, borrow, comptime | pending | Same E04xx–E06xx and the comptime codes on that slice |
 | G10 Codegen | pending | One `Main` returning `int`, same exit code as stage 0 |
 | G11 Runtime surface | pending | Hello world, same stdout as stage 0, `std` compiled by the product |
@@ -418,7 +419,23 @@ Work: resolve names and check types for a declared subset. Compare E02xx and E03
 
 Exit: those rows are `in`. A file outside the subset is still `out`, and the product may reject it with a single `unsupported` diagnostic that is never compared to stage 0.
 
-The G7 binary accepted all eight rejection cases in the G8 ledger. The G8 binary matched stage 0 on acceptance, diagnostic codes, phases, and exit status for all nine rows in `scripts/gate-check.sh`. `src.resolve` records which declaration each value name refers to. `src.check` records scalar types by token index. The nine G7 comparisons, package formatting, front-end checks, 19 package tests, and the build smoke check passed.
+The G7 binary accepted all eight rejection cases in the G8 ledger. The G8 binary matched stage 0 on acceptance, diagnostic codes, phases, and exit status for all nine rows in `scripts/gate-check.sh`. `src.resolve` records which declaration each value name refers to. `src.check` records scalar types by token index. The nine G7 comparisons, package formatting, front-end checks, 19 package tests, and the build smoke check passed. Backfilled witness recorded in `evidence/G8-check.txt`.
+
+### G8.1 — Cleanup and pre-G9 IR refactor
+
+Entry: G8 rows are `in`.
+
+Work: prepare the frontend data structures for MIR lowering, borrow checking, and multi-file compilation without expanding or regressing the G8 acceptance ledger.
+
+1. Record the missing `evidence/G8-check.txt` baseline, remove the 29 unreferenced `.parsefix/*.mk` scratch files, and advance the `SPEC.lock` / `docs/CONTRACTS.md` skill pin from `09c670aeed217dc1fc678510dd4855135dbe4a56` to `0b8d178d1d7536c4f88ad70295c857d90c322120` (adding `ut-mode-mk`).
+2. Add `src/load` `Span`, `Position`, and `SourceFile` with O(log N) line/byte-column lookup (`Slice.Search`), and `src/diag` `Phase`/`Diagnostic`/`DiagList` with earliest-phase selection.
+3. Replace string `lex.Token.kind` and per-token `a.Dup` copies with `enum Kind` + zero-copy `load.Span`.
+4. Replace token-index-keyed maps with dense arena-indexed pools (`parse.Ast`, `resolve.Resolution` with lexical scope chain and `Symbol.mutable`, `check.TypeTable` + `check.TypedFile`).
+5. Run `resolve.File` before `check.File` directly from `src/main.mk`, matching section 3.1 and stage 0 phase order, and keep explicit tests for uppercase radix prefixes (`0X`/`0O`/`0B` -> `E0101`).
+
+Exit: `evidence/G8.1-ir-refactor.txt` records `mk fmt --check`, `mk check`, `mk test`, `scripts/gate-smoke.sh`, `scripts/gate-parse.sh`, `scripts/gate-check.sh`, entry-point runs, and independent `ut-mode-mk` review pass.
+
+Record: `evidence/G8.1-ir-refactor.txt` on 2026-12-28. All 22 package tests, `mk fmt --check`, `mk check`, `scripts/gate-smoke.sh`, 9/9 `scripts/gate-parse.sh`, 9/9 `scripts/gate-check.sh`, entry-point runs, and round-2 independent `ut-mode-mk` review (`REVIEW PASS`, 0 open findings, diff verified unchanged) passed.
 
 ### G9 — MIR, borrow, comptime
 

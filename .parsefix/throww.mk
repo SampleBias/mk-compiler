@@ -1,3 +1,0 @@
-Answer() {
-    throw 1
-}

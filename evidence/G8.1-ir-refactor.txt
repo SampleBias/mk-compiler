@@ -1,0 +1,36 @@
+Gate G8.1 — Cleanup and pre-G9 IR refactor
+Date 2026-12-28
+Base commit a65af1233ade3b86a3e0f9cc597e32d0d5f0c40c
+Stage 0 commit b8fe652fa9153a7ceb4bcf3c7c3aa1e8c32137cd
+Stage 0 version mk 0.16.0 commit b8fe652fa915 (go1.27.5 linux/amd64, LLVM 21.1.8)
+Skill pin 0b8d178d1d7536c4f88ad70295c857d90c322120 (mk-lang + ut-mode-mk)
+
+Summary of changes
+- Backfilled evidence/G8-check.txt, deleted 29 unreferenced .parsefix/*.mk files, advanced SPEC.lock and docs/CONTRACTS.md skill pin from 09c670aeed21 to 0b8d178d1d75.
+- Added Span, Position, and SourceFile (O(log N) Slice.Search line/byte-column lookup) in src/load/load.mk and Phase/Diagnostic/DiagList in src/diag/diag.mk.
+- Refactored src/lex/lex.mk to enum Kind + zero-copy load.Span tokens (zero a.Dup calls per token).
+- Refactored src/parse/parse.mk, src/resolve/resolve.mk, and src/check/check.mk to dense arena-indexed pools (Ast, Resolution with lexical Scope chain and Symbol.mutable, TypeTable with Type.Func on function symbols, TypedFile) and multi-diagnostic DiagList collection.
+- Reordered src/main.mk to execute load -> lex -> parse -> resolve -> check in stage 0 section 3.1 order, emitting root/line/col/end_line/end_col JSON diagnostics.
+
+Package and gate checks
+- $MK_STAGE0 fmt --check — exit 0
+- $MK_STAGE0 check — exit 0
+- $MK_STAGE0 test — exit 0, 22 passed, 0 failed
+- scripts/gate-smoke.sh — exit 0, gate=pass (both builds hash 63d7d562782eafa45e107b98e781d7506385a21ba702b7bfef9ee3fbc9aaa874, go_files=none)
+- scripts/gate-parse.sh — exit 0, 9/9 PASS, gate=pass
+- scripts/gate-check.sh — exit 0, 9/9 PASS, gate=pass
+- Adversarial stage-0 parity (6 shadowing/spelling cases + uppercase radix 0X/0O/0B) — 6/6 PASS
+
+Entry-point binary runs
+- mk (no args): exit 0, stdout "source-language=mk stage0=b8fe652fa915"
+- mk check .checkfix/scalars.mk: exit 0, empty stdout/stderr
+- mk check --json .checkfix/scalars.mk: exit 0, {"version":1,"phase":null,"diagnostics":[],"omitted":0}
+- mk check .checkfix/boolean-mismatch.mk: exit 1, stderr E0301 at 3:12
+- mk check --json .checkfix/boolean-mismatch.mk: exit 1, E0301/types with root=1 and end_line/end_col
+- mk badcmd: exit 2, stderr "usage: mk check [--json] FILE"
+- mk check /nonexistent.mk: exit 2, stderr "<path>: NotFound"
+
+Independent ut-mode-mk review
+- Round 1 (session-20e9908b-061e-5a56-9303-05dd2ad43241): REVIEW FAIL (5 findings: Slice.Has, exact+folded scope maps to avoid cascading E0201/E0207, child-scope parent traversal test, Type.Func on function symbols + dead Stop removal, unused Ast.ExprToken removal). All 5 repaired.
+- Round 2 (session-dd37b38c-cc2b-5d72-b903-4eb43a27a142): REVIEW PASS, 0 open findings, candidate diff SHA-256 verified unchanged.
+- Acceptance decision: ACCEPT.
