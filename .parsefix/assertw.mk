@@ -1,0 +1,3 @@
+Answer() {
+    assert true
+}

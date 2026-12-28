@@ -1,0 +1,41 @@
+Gate G7 — Parse
+Date 2026-12-28
+Working directory /home/s4mpl3bi4s/mk-compiler
+Stage 0 /home/s4mpl3bi4s/.local/mk-stage0/mk
+Stage 0 tree /home/s4mpl3bi4s/Mk-Lang
+Stage 0 commit b8fe652fa9153a7ceb4bcf3c7c3aa1e8c32137cd
+MK_CACHE=/tmp/mk-compiler-stage0-cache
+
+Red — scripts/gate-parse.sh with MK_PRODUCT built from G6 (2849e10)
+
+Every file below gave the expected stage 0 result. For each file,
+the G6 product printed its version line to stdout and exited 0.
+The comparison script reported an invalid JSON report on all nine
+rows and exited 1.
+
+Green — scripts/gate-parse.sh, exit 0
+
+Each binary ran check --json FILE. Conformance paths are relative
+to the stage 0 tree. The answer fixture is relative to this package.
+
+File | Stage 0 (exit) | Product (exit) | Result
+.lexfix/answer.mk | accept (0) | accept (0) | PASS
+tests/conformance/codes/E0101_at_name.mk | E0101 (1) | E0101 (1) | PASS
+tests/conformance/codes/E0101_leading_zero.mk | E0101 (1) | E0101 (1) | PASS
+tests/conformance/codes/E1204.mk | E1204 (1) | E1204 (1) | PASS
+tests/conformance/codes/E1205.mk | E1205 (1) | E1205 (1) | PASS
+tests/conformance/codes/E1205_func.mk | E1205 (1) | E1205 (1) | PASS
+tests/conformance/codes/E1206.mk | E1206 (1) | E1206 (1) | PASS
+tests/conformance/codes/E1207.mk | E1207 (1) | E1207 (1) | PASS
+tests/conformance/codes/E1211.mk | E1211 (1) | E1211 (1) | PASS
+gate=pass
+
+Package checks
+
+$MK_STAGE0 fmt --check — exit 0
+$MK_STAGE0 check — exit 0
+$MK_STAGE0 test — exit 0, 12 passed, 0 failed
+scripts/gate-smoke.sh — exit 0, gate=pass
+
+The product also reported unsupported and exited 1 on a file containing
+`import std.fs`, outside the fixture grammar.

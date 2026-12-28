@@ -1,12 +1,10 @@
 # Mk compiler gate roadmap
 
-Status of this document: **approved**. G0 through G6 passed on 2026-12-28. G7 is next. Date: 2026-12-28.
+**Approved.** G0 through G8 passed on 2026-12-28. G9 is next.
 
 Amended the same day: the product is a compiler written in Mk. The earlier draft, which set the product language to Go, is replaced by section 4.
 
 This is the framework we update. A gate is a check with an entry condition, a fixed piece of work, and an exit artifact. The next gate starts when the current gate's artifact exists and matches this file. We do not skip a gate because a later one looks more useful.
-
-No compiler source lives in this repository yet. Building starts when the decisions in section 4 are approved.
 
 ## 1. Ground truth
 
@@ -258,8 +256,8 @@ Status values: `pending`, `active`, `passed`, `blocked`, `closed`.
 | G4 Product smoke | passed | `scripts/gate-smoke.sh`, `evidence/G4-smoke.txt` |
 | G5 Acceptance ledger | passed | `docs/ACCEPTANCE.md`, `docs/CONTRACTS.md` |
 | G6 Load and lex | passed | `src/load`, `src/lex`, ledger rows for that slice |
-| G7 Parse | pending | Same E01xx/E12xx as stage 0 on the parse slice |
-| G8 Names and types | pending | Same E02xx/E03xx on that slice |
+| G7 Parse | passed | `evidence/G7-parse.txt`, ledger rows for the parse slice |
+| G8 Names and types | passed | `src/resolve`, `src/check`, ledger rows for the names and types slice |
 | G9 MIR, borrow, comptime | pending | Same E04xx–E06xx and the comptime codes on that slice |
 | G10 Codegen | pending | One `Main` returning `int`, same exit code as stage 0 |
 | G11 Runtime surface | pending | Hello world, same stdout as stage 0, `std` compiled by the product |
@@ -410,6 +408,8 @@ The product and `$MK_STAGE0 check --json` must report the same error code on eac
 
 Exit: `docs/ACCEPTANCE.md` marks those rows `in`. `evidence/G7-parse.txt` lists each file, both codes, and the result.
 
+Record: `src.parse` produces function, parameter, and statement nodes that point back to tokens. The product runs one file through `check [--json] FILE`. All nine rows in the [G7 evidence](../evidence/G7-parse.txt) matched stage 0 on acceptance, diagnostic codes, and exit status. Package formatting, front-end checks, 12 tests, and the build smoke check passed.
+
 ### G8 — Names and types
 
 Entry: G7 rows are `in`.
@@ -417,6 +417,8 @@ Entry: G7 rows are `in`.
 Work: resolve names and check types for a declared subset. Compare E02xx and E03xx with stage 0 on that subset. The subset is listed in the ledger before the implementation change, so the gate's size is fixed first.
 
 Exit: those rows are `in`. A file outside the subset is still `out`, and the product may reject it with a single `unsupported` diagnostic that is never compared to stage 0.
+
+The G7 binary accepted all eight rejection cases in the G8 ledger. The G8 binary matched stage 0 on acceptance, diagnostic codes, phases, and exit status for all nine rows in `scripts/gate-check.sh`. `src.resolve` records which declaration each value name refers to. `src.check` records scalar types by token index. The nine G7 comparisons, package formatting, front-end checks, 19 package tests, and the build smoke check passed.
 
 ### G9 — MIR, borrow, comptime
 
@@ -516,4 +518,4 @@ The approved sequence is:
 3. G2 on that binary.
 4. Stop and report G2 before G3 adds the first Mk file.
 
-G0 through G6 are recorded. The stage 0 tree is untouched. `scripts/gate-smoke.sh` is the inner loop. The ledger's load and lex rows are `in` for the fixture tests. The next gate is G7.
+G0 through G8 are recorded. `scripts/gate-smoke.sh` builds and runs the product. `scripts/gate-parse.sh` and `scripts/gate-check.sh` compare the G7 and G8 slices with stage 0. The next gate is G9.

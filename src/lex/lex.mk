@@ -1,17 +1,17 @@
 import src.load
 
 export plain view struct Token {
-    kind: str
-    text: str
+    export kind: str
+    export text: str
 }
 
 // Scan tokenizes text that load.Normalize has already turned into LF.
 // The slice is the fixtures in this file: whitespace, comments, names,
-// the 39 keywords, integers, one-line strings, and the brackets and
-// colon forms those fixtures use. Term is the zero-width statement end
+// the 39 keywords, integers, one-line strings, and fixture punctuation.
+// Term is the zero-width statement end
 // stage 0 emits before a newline that ends a statement, and before EOF
-// when the file does not already end on one. Other bytes are one Bad
-// token each. Floats, characters, and the operator table are not in
+// when the file does not already end on one. Other scalars are one Bad
+// token each. Floats, characters, and the full operator table are not in
 // this slice.
 export Scan(a: &Arena, text: str): OutOfMemory!List[Token] from a {
     var out := List[Token].New(a)
@@ -69,9 +69,13 @@ export Scan(a: &Arena, text: str): OutOfMemory!List[Token] from a {
             i = e
         } else {
             kind := Punct(text, i)
-            // "Bad" is three letters and one source byte. Every other
-            // kind in this arm is its own spelling.
-            n := if kind == "Bad" { 1 } else { kind.Len() }
+            var end := i + kind.Len()
+            if kind == "Bad" {
+                end = i + 1
+                for end < text.Len() && (text.Byte(end) & 0xC0) == 0x80 {
+                    end += 1
+                }
+            }
             if kind == "(" || kind == "[" || kind == "{" {
                 try stack.Push(b)
             } else if kind == ")" {
@@ -81,8 +85,8 @@ export Scan(a: &Arena, text: str): OutOfMemory!List[Token] from a {
             } else if kind == "}" {
                 Close(mut stack, b'{')
             }
-            try Emit(a, mut out, mut last, kind, text[i..i + n])
-            i += n
+            try Emit(a, mut out, mut last, kind, text[i..end])
+            i = end
         }
     }
     if last != "" && last != "Term" {
@@ -96,18 +100,18 @@ Emit(a: &Arena, out: mut List[Token], last: mut str, kind: str, text: str): OutO
     // Both strings are copied. A keyword's kind is a slice of the source,
     // and the list must not keep that loan.
     try out.Push(Token(kind: try a.Dup(kind), text: try a.Dup(text)))
-    if Significant(kind) {
+    if !IsTrivia(kind) {
         *last = kind
     }
 }
 
-Significant(kind: str): bool {
+export IsTrivia(kind: str): bool {
     return match kind {
-        "Whitespace" { false }
-        "Newline" { false }
-        "Comment" { false }
-        "DocComment" { false }
-        _ { true }
+        "Whitespace" { true }
+        "Newline" { true }
+        "Comment" { true }
+        "DocComment" { true }
+        _ { false }
     }
 }
 
@@ -140,6 +144,7 @@ Close(stack: mut List[u8], want: u8) {
 Punct(text: str, i: int): str {
     b := text.Byte(i)
     if b == b':' && i + 1 < text.Len() && text.Byte(i + 1) == b'=' { return ":=" }
+    if b == b'-' && i + 1 < text.Len() && text.Byte(i + 1) == b'>' { return "->" }
     return match b {
         b'(' { "(" }
         b')' { ")" }
@@ -149,6 +154,8 @@ Punct(text: str, i: int): str {
         b'}' { "}" }
         b',' { "," }
         b':' { ":" }
+        b'=' { "=" }
+        b';' { ";" }
         _ { "Bad" }
     }
 }
@@ -332,6 +339,17 @@ test "slice punctuation and one bad byte" (sys: &System) {
     At(pair[1], "Bad", "@")
     slash := try Scan(&a, "/")
     At(slash[0], "Bad", "/")
+}
+
+test "parse punctuation and a complete unknown UTF-8 scalar" (sys: &System) {
+    toks := try Scan(sys.arena, "->;=é")
+    Assert(toks.Len() == 6)
+    At(toks[0], "->", "->")
+    At(toks[1], ";", ";")
+    At(toks[2], "=", "=")
+    At(toks[3], "Bad", "é")
+    At(toks[4], "Term", "")
+    At(toks[5], "EOF", "")
 }
 
 test "a normalized line break ends the statement" (sys: &System) {
