@@ -34,10 +34,10 @@ fork_commit_date: 2026-11-27
 fork_status: older snapshot of stage 0. Not the product, and not the line we build.
 
 skill_repo: https://github.com/SampleBias/mk-skill
-skill_commit: 09c670aeed217dc1fc678510dd4855135dbe4a56
-skill_commit_date: 2026-12-27
+skill_commit: 0b8d178d1d7536c4f88ad70295c857d90c322120
+skill_commit_date: 2026-12-28
 skill_install: /home/s4mpl3bi4s/.grok/skills/mk-lang
-skill_role: contract for writing the compiler's Mk source, and for Mk programs used as tests.
+skill_role: contract for writing the compiler's Mk source (mk-lang) and gate review lifecycle (ut-mode-mk), and for Mk programs used as tests.
 
 llvm_requirement: 21 or newer
 llvm_usage: the product emits textual LLVM IR and runs clang, then lld. No opt, no llc, no linked LLVM library. Same external toolchain as stage 0.

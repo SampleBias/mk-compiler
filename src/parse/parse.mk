@@ -1,199 +1,346 @@
+import src.diag
 import src.lex
+import src.load
 
-export enum Code {
-    Syntax
-    Async
-    FunctionKeyword
-    Semicolon
-    Let
-    Arrow
-    Unsupported
+export struct Param {
+    export name_tok: int
+    export type_tok: int
+    export span: load.Span
 }
 
-export error Rejected(code: Code, token: int)
-export type Error = Rejected | OutOfMemory
-
-export struct Parameter {
-    export name: int
-    export type_name: int
+export enum Expr {
+    Name(tok: int, span: load.Span)
+    Integer(tok: int, value: u64, span: load.Span)
+    Boolean(tok: int, value: bool, span: load.Span)
 }
 
-export enum Atom {
-    Name(token: int)
-    Integer(token: int, value: u64)
-    Boolean(token: int, value: bool)
-}
-
-export Atom.Token(self): int {
-    return match self {
-        .Name(token) { token }
-        .Integer(token, value: _) { token }
-        .Boolean(token, value: _) { token }
-    }
-}
-
-export enum Statement {
-    Bind(name: int, value: Atom, mutable: bool)
-    Return(keyword: int, value: ?Atom)
+export enum Stmt {
+    Bind(name_tok: int, init: int, mutable: bool, span: load.Span)
+    Return(keyword_tok: int, value: ?int, span: load.Span)
 }
 
 export struct Function {
-    export name: int
+    export name_tok: int
     export exported: bool
-    export parameters: List[Parameter]
-    export result: ?int
-    export body: List[Statement]
+    export params_start: int
+    export params_len: int
+    export result_tok: ?int
+    export stmts_start: int
+    export stmts_len: int
+    export span: load.Span
 }
 
-struct Cursor {
+export view struct Ast {
+    export functions: List[Function]
+    export params: List[Param]
+    export stmts: List[Stmt]
+    export exprs: List[Expr]
+}
+
+export Ast.FuncParams(&self, f: &Function): []Param from self {
+    return self.params[f.params_start..f.params_start + f.params_len]
+}
+
+export Ast.FuncStmts(&self, f: &Function): []Stmt from self {
+    return self.stmts[f.stmts_start..f.stmts_start + f.stmts_len]
+}
+
+export Ast.ExprSpan(&self, id: int): load.Span {
+    return match self.exprs[id] {
+        .Name(tok: _, span) { span }
+        .Integer(tok: _, value: _, span) { span }
+        .Boolean(tok: _, value: _, span) { span }
+    }
+}
+
+error Stop
+
+struct Parser {
+    source: str
     tokens: []lex.Token
     at: int
 }
 
-/// Parses the fixture grammar. Syntax nodes refer by index to the
-/// original tokens, including their trivia. The token stream ends in EOF.
-export File(a: &Arena, tokens: []lex.Token): Error!List[Function] from a {
-    var p := Cursor(tokens, at: 0)
-    p.SkipTrivia()
-    var functions := List[Function].New(a)
-    for p.Kind() != "EOF" {
-        if p.Take("Term") { continue }
-        try functions.Push(try p.FunctionDecl(a))
-        if p.Kind() != "EOF" && !p.Take("Term") { fail Rejected(code: .Syntax, token: p.at) }
+/// Parses the fixture grammar into arena-indexed AST pools and records errors in diags.
+export File(
+    a: &Arena,
+    file: &load.SourceFile,
+    tokens: []lex.Token,
+    diags: mut diag.DiagList,
+): OutOfMemory!Ast from a {
+    var ast := Ast(
+        functions: List[Function].New(a),
+        params: List[Param].New(a),
+        stmts: List[Stmt].New(a),
+        exprs: List[Expr].New(a),
+    )
+    var p := Parser(source: file.text, tokens, at: 0)
+    p.FileLoop(mut ast, diags) else e {
+        match e {
+            Stop {}
+            OutOfMemory { fail OutOfMemory }
+        }
     }
-    return functions
+    return ast
 }
 
-Cursor.FunctionDecl(mut self, a: &Arena): Error!Function from a {
-    exported := self.Take("export")
+Parser.FileLoop(mut self, ast: mut Ast, diags: mut diag.DiagList): Stop|OutOfMemory!void {
+    self.SkipTrivia()
+    for self.Kind() != .Eof {
+        if self.Take(.Term) { continue }
+        try self.FunctionDecl(ast, diags)
+        if self.Kind() != .Eof && !self.Take(.Term) {
+            try self.Record(diags, "E0101", "invalid syntax", self.at)
+            fail Stop
+        }
+    }
+}
+
+Parser.FunctionDecl(mut self, ast: mut Ast, diags: mut diag.DiagList): Stop|OutOfMemory!void {
+    start_span := self.tokens[self.at].span
+    exported := self.Take(.KwExport)
     kind := self.Kind()
-    if (kind == "fn" || kind == "Ident") && self.NextKind() == "Ident" {
-        match self.tokens[self.at].text {
-            "async" { fail Rejected(code: .Async, token: self.at) }
-            "fn" { fail Rejected(code: .FunctionKeyword, token: self.at) }
-            "func" { fail Rejected(code: .FunctionKeyword, token: self.at) }
-            "def" { fail Rejected(code: .FunctionKeyword, token: self.at) }
+    if (kind == .KwFn || kind == .Ident) && self.NextKind() == .Ident {
+        match self.TokText(self.at) {
+            "async" {
+                try self.Record(diags, "E1204", "Mk functions do not use async", self.at)
+                fail Stop
+            }
+            "fn" {
+                try self.Record(
+                    diags,
+                    "E1205",
+                    "declare the function by its signature",
+                    self.at,
+                )
+                fail Stop
+            }
+            "func" {
+                try self.Record(
+                    diags,
+                    "E1205",
+                    "declare the function by its signature",
+                    self.at,
+                )
+                fail Stop
+            }
+            "def" {
+                try self.Record(
+                    diags,
+                    "E1205",
+                    "declare the function by its signature",
+                    self.at,
+                )
+                fail Stop
+            }
             _ {}
         }
     }
-    name := try self.Name()
-    try self.Expect("(")
-    var parameters := List[Parameter].New(a)
-    for self.Kind() != ")" {
-        param_name := try self.Name()
-        if self.tokens[param_name].text == "self" {
-            fail Rejected(code: .Unsupported, token: param_name)
+    name_tok := try self.Name(diags)
+    try self.Expect(diags, .LParen)
+    params_start := ast.params.Len()
+    for self.Kind() != .RParen {
+        param_tok := try self.Name(diags)
+        if self.TokText(param_tok) == "self" {
+            try self.Record(diags, "unsupported", "outside the G7 parse slice", param_tok)
+            fail Stop
         }
-        try self.Expect(":")
-        type_name := try self.Name()
-        try parameters.Push(Parameter(name: param_name, type_name))
-        if !self.Take(",") { break }
+        try self.Expect(diags, .Colon)
+        type_tok := try self.Name(diags)
+        param_span := JoinSpan(self.tokens[param_tok].span, self.tokens[type_tok].span)
+        try ast.params.Push(Param(name_tok: param_tok, type_tok, span: param_span))
+        if !self.Take(.Comma) { break }
     }
-    try self.Expect(")")
+    try self.Expect(diags, .RParen)
+    params_len := ast.params.Len() - params_start
 
-    var result: ?int = none
-    if self.Take(":") {
-        result = some(try self.Name())
-    } else if self.Kind() == "->" {
-        fail Rejected(code: .Arrow, token: self.at)
-    } else if self.Kind() == "Ident" && self.NextKind() == "{" {
-        fail Rejected(code: .Syntax, token: self.at)
+    var result_tok: ?int = none
+    if self.Take(.Colon) {
+        result_tok = some(try self.Name(diags))
+    } else if self.Kind() == .Arrow {
+        try self.Record(diags, "E1211", "introduce the result type with :", self.at)
+        fail Stop
+    } else if self.Kind() == .Ident && self.NextKind() == .LBrace {
+        try self.Record(diags, "E0101", "invalid syntax", self.at)
+        fail Stop
     }
-    try self.Expect("{")
+    try self.Expect(diags, .LBrace)
 
-    var body := List[Statement].New(a)
-    for !self.Take("}") {
-        try body.Push(try self.StatementDecl())
-        if self.Kind() != "}" {
-            try self.Expect("Term")
+    stmts_start := ast.stmts.Len()
+    var end_span := self.tokens[self.at].span
+    for {
+        if self.Kind() == .RBrace {
+            end_span = self.tokens[self.at].span
+            self.Advance()
+            break
+        }
+        try self.StatementDecl(ast, diags)
+        if self.Kind() != .RBrace {
+            try self.Expect(diags, .Term)
         }
     }
-    return Function(name, exported, parameters, result, body)
+    stmts_len := ast.stmts.Len() - stmts_start
+    try ast.functions.Push(Function(
+        name_tok,
+        exported,
+        params_start,
+        params_len,
+        result_tok,
+        stmts_start,
+        stmts_len,
+        span: JoinSpan(start_span, end_span),
+    ))
 }
 
-Cursor.StatementDecl(mut self): Rejected!Statement {
-    keyword := self.at
-    if self.Take("return") {
-        if self.Kind() == "Term" || self.Kind() == "}" { return .Return(keyword, value: none) }
-        return .Return(keyword, value: some(try self.Atom()))
+Parser.StatementDecl(mut self, ast: mut Ast, diags: mut diag.DiagList): Stop|OutOfMemory!void {
+    keyword_tok := self.at
+    if self.Take(.KwReturn) {
+        kw_span := self.tokens[keyword_tok].span
+        if self.Kind() == .Term || self.Kind() == .RBrace {
+            try ast.stmts.Push(.Return(keyword_tok, value: none, span: kw_span))
+            return
+        }
+        expr_id := try self.Atom(ast, diags)
+        stmt_span := JoinSpan(kw_span, ast.ExprSpan(expr_id))
+        try ast.stmts.Push(.Return(keyword_tok, value: some(expr_id), span: stmt_span))
+        return
     }
-    mutable := self.Take("var")
-    if !mutable && self.tokens[self.at].text == "let" && self.NextKind() == "Ident" {
-        fail Rejected(code: .Let, token: self.at)
+    start_span := self.tokens[self.at].span
+    mutable := self.Take(.KwVar)
+    if !mutable && self.TokText(self.at) == "let" && self.NextKind() == .Ident {
+        try self.Record(diags, "E1207", "bind with := or var", self.at)
+        fail Stop
     }
-    name := try self.Name()
-    try self.Expect(":=")
-    return .Bind(name, value: try self.Atom(), mutable)
+    name_tok := try self.Name(diags)
+    try self.Expect(diags, .ColonEq)
+    init := try self.Atom(ast, diags)
+    stmt_span := JoinSpan(start_span, ast.ExprSpan(init))
+    try ast.stmts.Push(.Bind(name_tok, init, mutable, span: stmt_span))
 }
 
-Cursor.Atom(mut self): Rejected!Atom {
+Parser.Atom(mut self, ast: mut Ast, diags: mut diag.DiagList): Stop|OutOfMemory!int {
     index := self.at
     tok := self.tokens[index]
-    if tok.kind == "Int" {
-        value := IntegerValue(tok.text) else fail Rejected(code: .Syntax, token: index)
+    text := self.TokText(index)
+    if tok.kind == .Int {
+        value := IntegerValue(text) else {
+            msg := if HasUppercasePrefix(text) {
+                "number prefixes are lowercase"
+            } else {
+                "invalid syntax"
+            }
+            try self.Record(diags, "E0101", msg, index)
+            fail Stop
+        }
         self.Advance()
-        return .Integer(token: index, value)
+        id := ast.exprs.Len()
+        try ast.exprs.Push(.Integer(tok: index, value, span: tok.span))
+        return id
     }
-    if tok.text == "true" || tok.text == "false" {
+    if text == "true" || text == "false" {
         self.Advance()
-        return .Boolean(token: index, value: tok.text == "true")
+        id := ast.exprs.Len()
+        try ast.exprs.Push(.Boolean(tok: index, value: text == "true", span: tok.span))
+        return id
     }
-    return .Name(token: try self.Name())
+    name_tok := try self.Name(diags)
+    id := ast.exprs.Len()
+    try ast.exprs.Push(.Name(tok: name_tok, span: self.tokens[name_tok].span))
+    return id
 }
 
-Cursor.Name(mut self): Rejected!int {
+Parser.Name(mut self, diags: mut diag.DiagList): Stop|OutOfMemory!int {
     index := self.at
-    try self.Expect("Ident")
+    try self.Expect(diags, .Ident)
     return index
 }
 
-Cursor.Expect(mut self, kind: str): Rejected!void {
+Parser.Expect(mut self, diags: mut diag.DiagList, kind: lex.Kind): Stop|OutOfMemory!void {
     if self.Take(kind) { return }
     tok := self.tokens[self.at]
-    code := match tok.kind {
-        ";" { Code.Semicolon }
-        "EOF" { Code.Syntax }
-        "Term" { Code.Syntax }
-        ")" { Code.Syntax }
-        "}" { Code.Syntax }
-        "," { Code.Syntax }
-        "Bad" { if tok.text == "@" { Code.Syntax } else { Code.Unsupported } }
-        _ { Code.Unsupported }
+    detail := match tok.kind {
+        .Semi { (code: "E1206", message: "end the statement with a newline") }
+        .Eof { (code: "E0101", message: "invalid syntax") }
+        .Term { (code: "E0101", message: "invalid syntax") }
+        .RParen { (code: "E0101", message: "invalid syntax") }
+        .RBrace { (code: "E0101", message: "invalid syntax") }
+        .Comma { (code: "E0101", message: "invalid syntax") }
+        .Bad {
+            if self.TokText(self.at) == "@" {
+                (code: "E0101", message: "invalid syntax")
+            } else {
+                (code: "unsupported", message: "outside the G7 parse slice")
+            }
+        }
+        _ { (code: "unsupported", message: "outside the G7 parse slice") }
     }
-    fail Rejected(code, token: self.at)
+    try self.Record(diags, detail.code, detail.message, self.at)
+    fail Stop
 }
 
-Cursor.Kind(&self): str { return self.tokens[self.at].kind }
-
-Cursor.NextKind(&self): str {
-    var next := *self
-    next.Advance()
-    return next.Kind()
+Parser.Record(
+    &self,
+    diags: mut diag.DiagList,
+    code: str into diags,
+    message: str into diags,
+    token: int,
+): OutOfMemory!void {
+    try diags.Push(.Parse, code, message, self.tokens[token].span)
 }
 
-Cursor.Take(mut self, kind: str): bool {
+Parser.TokText(&self, index: int): str {
+    return lex.Text(self.source, self.tokens[index])
+}
+
+Parser.Kind(&self): lex.Kind {
+    return self.tokens[self.at].kind
+}
+
+Parser.NextKind(&self): lex.Kind {
+    var next := self.at
+    if self.tokens[next].kind != .Eof {
+        next += 1
+        for self.tokens[next].kind.IsTrivia() {
+            next += 1
+        }
+    }
+    return self.tokens[next].kind
+}
+
+Parser.Take(mut self, kind: lex.Kind): bool {
     if self.Kind() != kind { return false }
     self.Advance()
     return true
 }
 
-Cursor.Advance(mut self) {
-    if self.Kind() != "EOF" {
+Parser.Advance(mut self) {
+    if self.Kind() != .Eof {
         self.at += 1
         self.SkipTrivia()
     }
 }
 
-Cursor.SkipTrivia(mut self) {
-    for lex.IsTrivia(self.Kind()) {
+Parser.SkipTrivia(mut self) {
+    for self.Kind().IsTrivia() {
         self.at += 1
     }
+}
+
+JoinSpan(a: load.Span, b: load.Span): load.Span {
+    return load.Span(file: a.file, start: a.start, end: b.end)
+}
+
+HasUppercasePrefix(text: str): bool {
+    if text.Len() < 2 || text.Byte(0) != b'0' { return false }
+    mark := text.Byte(1)
+    return mark == b'X' || mark == b'O' || mark == b'B'
 }
 
 IntegerValue(text: str): ?u64 {
     var start := 0
     var base: u64 = 10
     if text.Len() >= 2 && text.Byte(0) == b'0' {
+        if HasUppercasePrefix(text) { return none }
         base = match text.Byte(1) {
             b'b' { 2 }
             b'o' { 8 }
@@ -234,58 +381,85 @@ IntegerValue(text: str): ?u64 {
 
 test "function nodes refer to the original tokens" (sys: &System) {
     source := "// note\nexport Answer(n: int,): int {\n    var value := 0x_ff\n    return n\n}\nEmpty() { return }\n"
-    tokens := try lex.Scan(sys.arena, source)
-    functions := try File(sys.arena, tokens[..])
-    Assert(functions.Len() == 2)
-    first := &functions[0]
+    file := try load.SourceFile.New(sys.arena, 0, "t.mk", source)
+    tokens := try lex.ScanFile(sys.arena, &file)
+    var diags := diag.DiagList.New(sys.arena)
+    ast := try File(sys.arena, &file, tokens[..], mut diags)
+    Assert(!diags.HasErrors())
+    Assert(ast.functions.Len() == 2)
+
+    first := &ast.functions[0]
     Assert(first.exported)
-    Assert(tokens[first.name].text == "Answer")
-    Assert(tokens[first.result else { -1 }].text == "int")
-    Assert(first.parameters.Len() == 1)
-    Assert(tokens[first.parameters[0].name].text == "n")
-    Assert(tokens[first.parameters[0].type_name].text == "int")
-    Assert(first.body.Len() == 2)
-    match first.body[0] {
-        .Bind(name, value, mutable) {
-            Assert(tokens[name].text == "value")
-            Assert(value is .Integer(token: _, value: 255))
-            Assert(tokens[value.Token()].text == "0x_ff")
+    Assert(file.Slice(tokens[first.name_tok].span) == "Answer")
+    Assert(file.Slice(tokens[first.result_tok else { 0 }].span) == "int")
+    params := ast.FuncParams(first)
+    Assert(params.Len() == 1)
+    Assert(file.Slice(tokens[params[0].name_tok].span) == "n")
+    Assert(file.Slice(tokens[params[0].type_tok].span) == "int")
+    stmts := ast.FuncStmts(first)
+    Assert(stmts.Len() == 2)
+    match stmts[0] {
+        .Bind(name_tok, init, mutable, span: _) {
+            Assert(file.Slice(tokens[name_tok].span) == "value")
+            Assert(ast.exprs[init] is .Integer(tok: _, value: 255, span: _))
+            Assert(file.Slice(ast.ExprSpan(init)) == "0x_ff")
             Assert(mutable)
         }
         _ { Assert(false) }
     }
-    if first.body[1] is .Return(keyword: _, value), atom := value {
-        Assert(atom is .Name(token: _))
-        Assert(tokens[atom.Token()].text == "n")
+    if stmts[1] is .Return(keyword_tok: _, value, span: _), expr_id := value {
+        Assert(ast.exprs[expr_id] is .Name(tok: _, span: _))
+        Assert(file.Slice(ast.ExprSpan(expr_id)) == "n")
     } else {
         Assert(false)
     }
-    second := &functions[1]
+
+    second := &ast.functions[1]
     Assert(!second.exported)
-    Assert(tokens[second.name].text == "Empty")
-    Assert(second.result.IsNone())
-    Assert(second.parameters.Len() == 0)
-    Assert(second.body.Len() == 1)
-    Assert(second.body[0] is .Return(keyword: _, value: none))
+    Assert(file.Slice(tokens[second.name_tok].span) == "Empty")
+    Assert(second.result_tok.IsNone())
+    Assert(ast.FuncParams(second).Len() == 0)
+    second_stmts := ast.FuncStmts(second)
+    Assert(second_stmts.Len() == 1)
+    Assert(second_stmts[0] is .Return(keyword_tok: _, value: none, span: _))
 }
 
 test "empty file, truncated body, and syntax outside the slice" (sys: &System) {
-    empty := try lex.Scan(sys.arena, "/// comment\n")
-    Assert((try File(sys.arena, empty[..])).Len() == 0)
-    truncated := try lex.Scan(sys.arena, "F() { return 1")
-    Assert(File(sys.arena, truncated[..]) is err(Rejected(code: .Syntax, token: _)))
-    import_decl := try lex.Scan(sys.arena, "import std.fs\n")
-    Assert(File(sys.arena, import_decl[..]) is err(Rejected(code: .Unsupported, token: 0)))
-    expression := try lex.Scan(sys.arena, "F(): int { return 1 + 2 }")
-    Assert(File(sys.arena, expression[..]) is err(Rejected(code: .Unsupported, token: _)))
+    empty_file := try load.SourceFile.New(sys.arena, 0, "empty.mk", "/// comment\n")
+    empty := try lex.ScanFile(sys.arena, &empty_file)
+    var empty_diags := diag.DiagList.New(sys.arena)
+    empty_ast := try File(sys.arena, &empty_file, empty[..], mut empty_diags)
+    Assert(!empty_diags.HasErrors())
+    Assert(empty_ast.functions.Len() == 0)
+
+    trunc_file := try load.SourceFile.New(sys.arena, 0, "trunc.mk", "F() { return 1")
+    truncated := try lex.ScanFile(sys.arena, &trunc_file)
+    var trunc_diags := diag.DiagList.New(sys.arena)
+    _ = try File(sys.arena, &trunc_file, truncated[..], mut trunc_diags)
+    Assert(trunc_diags.Len() == 1 && trunc_diags.Items()[0].code == "E0101")
+
+    imp_file := try load.SourceFile.New(sys.arena, 0, "imp.mk", "import std.fs\n")
+    import_decl := try lex.ScanFile(sys.arena, &imp_file)
+    var imp_diags := diag.DiagList.New(sys.arena)
+    _ = try File(sys.arena, &imp_file, import_decl[..], mut imp_diags)
+    Assert(imp_diags.Len() == 1 && imp_diags.Items()[0].code == "unsupported")
+
+    expr_file := try load.SourceFile.New(sys.arena, 0, "expr.mk", "F(): int { return 1 + 2 }")
+    expression := try lex.ScanFile(sys.arena, &expr_file)
+    var expr_diags := diag.DiagList.New(sys.arena)
+    _ = try File(sys.arena, &expr_file, expression[..], mut expr_diags)
+    Assert(expr_diags.Len() == 1 && expr_diags.Items()[0].code == "unsupported")
 }
 
 test "receiver syntax is outside the parameter grammar" (sys: &System) {
-    tokens := try lex.Scan(sys.arena, "F(self: int): int { return self }")
-    Assert(File(sys.arena, tokens[..]) is err(Rejected(code: .Unsupported, token: _)))
+    file := try load.SourceFile.New(sys.arena, 0, "recv.mk", "F(self: int): int { return self }")
+    tokens := try lex.ScanFile(sys.arena, &file)
+    var diags := diag.DiagList.New(sys.arena)
+    _ = try File(sys.arena, &file, tokens[..], mut diags)
+    Assert(diags.Len() == 1 && diags.Items()[0].code == "unsupported")
 }
 
-test "integer spelling is checked without overflow" {
+test "integer spelling and uppercase radix prefixes match stage 0" (sys: &System) {
     Assert(IntegerValue("1_000") is some(1000))
     Assert(IntegerValue("0b1_0") is some(2))
     Assert(IntegerValue("0o_7") is some(7))
@@ -297,4 +471,14 @@ test "integer spelling is checked without overflow" {
     Assert(IntegerValue("1_").IsNone())
     Assert(IntegerValue("0b2").IsNone())
     Assert(IntegerValue("0x_").IsNone())
+
+    for bad in ["0XFF", "0O17", "0B101", "0X_FF"] {
+        Assert(IntegerValue(bad).IsNone())
+        src := try sys.arena.Fmt("F(): int {{ return {bad} }}\n")
+        file := try load.SourceFile.New(sys.arena, 0, "radix.mk", src)
+        tokens := try lex.ScanFile(sys.arena, &file)
+        var diags := diag.DiagList.New(sys.arena)
+        _ = try File(sys.arena, &file, tokens[..], mut diags)
+        Assert(diags.Len() == 1 && diags.Items()[0].code == "E0101")
+    }
 }

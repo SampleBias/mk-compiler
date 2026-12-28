@@ -1,3 +1,0 @@
-Answer() {
-    assert true
-}

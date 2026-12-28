@@ -1,0 +1,29 @@
+Gate G8 — Names and types
+Date 2026-12-28
+Baseline commit a65af1233ade3b86a3e0f9cc597e32d0d5f0c40c
+Stage 0 commit b8fe652fa9153a7ceb4bcf3c7c3aa1e8c32137cd
+Stage 0 version mk 0.16.0 commit b8fe652fa915 (go1.27.5 linux/amd64, LLVM 21.1.8)
+
+Backfilled witness recorded before Gate G8.1 refactored the frontend IR.
+Each binary ran check --json FILE via scripts/gate-check.sh.
+
+File | Expected | Stage 0 (exit) | Product (exit) | Result
+.checkfix/scalars.mk | accept | accept (0) | accept (0) | PASS
+tests/conformance/codes/E0201.mk | E0201/names | E0201/names (1) | E0201/names (1) | PASS
+tests/conformance/codes/E0206.mk | E0206/names | E0206/names (1) | E0206/names (1) | PASS
+.checkfix/folded-use.mk | E0207/names | E0207/names (1) | E0207/names (1) | PASS
+tests/conformance/codes/E0208.mk | E0208/types | E0208/types (1) | E0208/types (1) | PASS
+tests/conformance/codes/E0301.mk | E0301/types | E0301/types (1) | E0301/types (1) | PASS
+.checkfix/boolean-mismatch.mk | E0301/types | E0301/types (1) | E0301/types (1) | PASS
+.checkfix/missing-value.mk | E0301/types | E0301/types (1) | E0301/types (1) | PASS
+tests/conformance/codes/E0303_literal.mk | E0303/types | E0303/types (1) | E0303/types (1) | PASS
+gate=pass
+
+Package checks at a65af12
+
+$MK_STAGE0 fmt --check — exit 0
+$MK_STAGE0 check — exit 0
+$MK_STAGE0 test — exit 0, 19 passed, 0 failed
+scripts/gate-smoke.sh — exit 0, gate=pass (deterministic hash 4b6b7e7f01dfc92eb6d4ef54dd6aaeec17c7f29ffc7b642bc252ee1c11e26acf)
+scripts/gate-parse.sh — exit 0, gate=pass (9/9)
+scripts/gate-check.sh — exit 0, gate=pass (9/9)

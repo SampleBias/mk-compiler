@@ -1,23 +1,170 @@
 import src.load
 
-export plain view struct Token {
-    export kind: str
-    export text: str
+export enum Kind {
+    Whitespace
+    Newline
+    Comment
+    DocComment
+    Term
+    Eof
+    Ident
+    Underscore
+    Int
+    Str
+    Bad
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Comma
+    Colon
+    ColonEq
+    Eq
+    Semi
+    Arrow
+    KwAsm
+    KwBecome
+    KwBreak
+    KwConst
+    KwContinue
+    KwDefer
+    KwElse
+    KwEnsures
+    KwEnum
+    KwError
+    KwExport
+    KwExtern
+    KwFail
+    KwFn
+    KwFor
+    KwGen
+    KwGo
+    KwIf
+    KwImpl
+    KwImport
+    KwIn
+    KwInterface
+    KwInvariant
+    KwIs
+    KwLinear
+    KwMatch
+    KwMut
+    KwOnerr
+    KwQuote
+    KwRequires
+    KwReturn
+    KwScope
+    KwStruct
+    KwTest
+    KwTry
+    KwType
+    KwUnsafe
+    KwVar
+    KwView
 }
 
-// Scan tokenizes text that load.Normalize has already turned into LF.
-// The slice is the fixtures in this file: whitespace, comments, names,
-// the 39 keywords, integers, one-line strings, and fixture punctuation.
-// Term is the zero-width statement end
-// stage 0 emits before a newline that ends a statement, and before EOF
-// when the file does not already end on one. Other scalars are one Bad
-// token each. Floats, characters, and the full operator table are not in
-// this slice.
+export struct Token {
+    export kind: Kind
+    export span: load.Span
+}
+
+/// Scans LF-normalized source text into tokens with byte spans referencing the file.
+export ScanFile(a: &Arena, file: &load.SourceFile): OutOfMemory!List[Token] from a {
+    return try ScanWithFile(a, file.id, file.text)
+}
+
 export Scan(a: &Arena, text: str): OutOfMemory!List[Token] from a {
+    return try ScanWithFile(a, 0, text)
+}
+
+export Text(source: str, tok: Token): str from source {
+    return source[tok.span.start..tok.span.end]
+}
+
+export Kind.IsTrivia(self): bool {
+    return match self {
+        .Whitespace { true }
+        .Newline { true }
+        .Comment { true }
+        .DocComment { true }
+        _ { false }
+    }
+}
+
+export Kind.Label(self): str {
+    return match self {
+        .Whitespace { "Whitespace" }
+        .Newline { "Newline" }
+        .Comment { "Comment" }
+        .DocComment { "DocComment" }
+        .Term { "Term" }
+        .Eof { "EOF" }
+        .Ident { "Ident" }
+        .Underscore { "Underscore" }
+        .Int { "Int" }
+        .Str { "Str" }
+        .Bad { "Bad" }
+        .LParen { "(" }
+        .RParen { ")" }
+        .LBracket { "[" }
+        .RBracket { "]" }
+        .LBrace { "{" }
+        .RBrace { "}" }
+        .Comma { "," }
+        .Colon { ":" }
+        .ColonEq { ":=" }
+        .Eq { "=" }
+        .Semi { ";" }
+        .Arrow { "->" }
+        .KwAsm { "asm" }
+        .KwBecome { "become" }
+        .KwBreak { "break" }
+        .KwConst { "const" }
+        .KwContinue { "continue" }
+        .KwDefer { "defer" }
+        .KwElse { "else" }
+        .KwEnsures { "ensures" }
+        .KwEnum { "enum" }
+        .KwError { "error" }
+        .KwExport { "export" }
+        .KwExtern { "extern" }
+        .KwFail { "fail" }
+        .KwFn { "fn" }
+        .KwFor { "for" }
+        .KwGen { "gen" }
+        .KwGo { "go" }
+        .KwIf { "if" }
+        .KwImpl { "impl" }
+        .KwImport { "import" }
+        .KwIn { "in" }
+        .KwInterface { "interface" }
+        .KwInvariant { "invariant" }
+        .KwIs { "is" }
+        .KwLinear { "linear" }
+        .KwMatch { "match" }
+        .KwMut { "mut" }
+        .KwOnerr { "onerr" }
+        .KwQuote { "quote" }
+        .KwRequires { "requires" }
+        .KwReturn { "return" }
+        .KwScope { "scope" }
+        .KwStruct { "struct" }
+        .KwTest { "test" }
+        .KwTry { "try" }
+        .KwType { "type" }
+        .KwUnsafe { "unsafe" }
+        .KwVar { "var" }
+        .KwView { "view" }
+    }
+}
+
+ScanWithFile(a: &Arena, file_id: int, text: str): OutOfMemory!List[Token] from a {
     var out := List[Token].New(a)
     var stack := List[u8].New(a)
     var i := 0
-    var last := ""
+    var last: ?Kind = none
     for i < text.Len() {
         b := text.Byte(i)
         if b == b' ' || b == b'\t' {
@@ -25,24 +172,24 @@ export Scan(a: &Arena, text: str): OutOfMemory!List[Token] from a {
             for e < text.Len() && (text.Byte(e) == b' ' || text.Byte(e) == b'\t') {
                 e += 1
             }
-            try Emit(a, mut out, mut last, "Whitespace", text[i..e])
+            try Emit(mut out, mut last, .Whitespace, load.Span(file: file_id, start: i, end: e))
             i = e
         } else if b == b'\n' {
-            if StmtMode(&stack) && EndsStatement(last) && last != "Term" {
-                try Emit(a, mut out, mut last, "Term", "")
+            if prev := last, StmtMode(&stack) && EndsStatement(prev) && prev != .Term {
+                try Emit(mut out, mut last, .Term, load.Span(file: file_id, start: i, end: i))
             }
-            try Emit(a, mut out, mut last, "Newline", text[i..i + 1])
+            try Emit(mut out, mut last, .Newline, load.Span(file: file_id, start: i, end: i + 1))
             i += 1
         } else if b == b'/' && i + 1 < text.Len() && text.Byte(i + 1) == b'/' {
             var e := i
             for e < text.Len() && text.Byte(e) != b'\n' {
                 e += 1
             }
-            var kind := "Comment"
+            var kind := Kind.Comment
             if e - i >= 3 && text.Byte(i + 2) == b'/' && (e - i == 3 || text.Byte(i + 3) != b'/') {
-                kind = "DocComment"
+                kind = .DocComment
             }
-            try Emit(a, mut out, mut last, kind, text[i..e])
+            try Emit(mut out, mut last, kind, load.Span(file: file_id, start: i, end: e))
             i = e
         } else if IsIdentStart(b) {
             var e := i + 1
@@ -51,81 +198,70 @@ export Scan(a: &Arena, text: str): OutOfMemory!List[Token] from a {
             }
             word := text[i..e]
             kind := if word == "_" {
-                "Underscore"
-            } else if IsKeyword(word) {
-                word
+                Kind.Underscore
+            } else if kw := KeywordKind(word) {
+                kw
             } else {
-                "Ident"
+                Kind.Ident
             }
-            try Emit(a, mut out, mut last, kind, word)
+            try Emit(mut out, mut last, kind, load.Span(file: file_id, start: i, end: e))
             i = e
         } else if IsDigit(b) {
             e := NumberEnd(text, i)
-            try Emit(a, mut out, mut last, "Int", text[i..e])
+            try Emit(mut out, mut last, .Int, load.Span(file: file_id, start: i, end: e))
             i = e
         } else if b == b'"' {
             e := StringEnd(text, i)
-            try Emit(a, mut out, mut last, "Str", text[i..e])
+            try Emit(mut out, mut last, .Str, load.Span(file: file_id, start: i, end: e))
             i = e
         } else {
-            kind := Punct(text, i)
-            var end := i + kind.Len()
-            if kind == "Bad" {
+            p := Punct(text, i)
+            var end := i + p.width
+            if p.kind == .Bad {
                 end = i + 1
                 for end < text.Len() && (text.Byte(end) & 0xC0) == 0x80 {
                     end += 1
                 }
             }
-            if kind == "(" || kind == "[" || kind == "{" {
-                try stack.Push(b)
-            } else if kind == ")" {
-                Close(mut stack, b'(')
-            } else if kind == "]" {
-                Close(mut stack, b'[')
-            } else if kind == "}" {
-                Close(mut stack, b'{')
+            match p.kind {
+                .LParen { try stack.Push(b'(') }
+                .LBracket { try stack.Push(b'[') }
+                .LBrace { try stack.Push(b'{') }
+                .RParen { Close(mut stack, b'(') }
+                .RBracket { Close(mut stack, b'[') }
+                .RBrace { Close(mut stack, b'{') }
+                _ {}
             }
-            try Emit(a, mut out, mut last, kind, text[i..end])
+            try Emit(mut out, mut last, p.kind, load.Span(file: file_id, start: i, end))
             i = end
         }
     }
-    if last != "" && last != "Term" {
-        try Emit(a, mut out, mut last, "Term", "")
+    eof_span := load.Span(file: file_id, start: text.Len(), end: text.Len())
+    if prev := last, prev != .Term {
+        try Emit(mut out, mut last, .Term, eof_span)
     }
-    try Emit(a, mut out, mut last, "EOF", "")
+    try Emit(mut out, mut last, .Eof, eof_span)
     return out
 }
 
-Emit(a: &Arena, out: mut List[Token], last: mut str, kind: str, text: str): OutOfMemory!void {
-    // Both strings are copied. A keyword's kind is a slice of the source,
-    // and the list must not keep that loan.
-    try out.Push(Token(kind: try a.Dup(kind), text: try a.Dup(text)))
-    if !IsTrivia(kind) {
-        *last = kind
+Emit(out: mut List[Token], last: mut ?Kind, kind: Kind, span: load.Span): OutOfMemory!void {
+    try out.Push(Token(kind, span))
+    if !kind.IsTrivia() {
+        *last = some(kind)
     }
 }
 
-export IsTrivia(kind: str): bool {
-    return match kind {
-        "Whitespace" { true }
-        "Newline" { true }
-        "Comment" { true }
-        "DocComment" { true }
-        _ { false }
-    }
-}
-
-EndsStatement(last: str): bool {
+EndsStatement(last: Kind): bool {
     return match last {
-        "Ident" { true }
-        ")" { true }
-        "]" { true }
-        "}" { true }
-        "return" { true }
-        "break" { true }
-        "continue" { true }
-        "Int" { true }
-        "Str" { true }
+        .Ident { true }
+        .RParen { true }
+        .RBracket { true }
+        .RBrace { true }
+        .KwReturn { true }
+        .KwBreak { true }
+        .KwContinue { true }
+        .Int { true }
+        .Str { true }
         _ { false }
     }
 }
@@ -141,25 +277,32 @@ Close(stack: mut List[u8], want: u8) {
     }
 }
 
-Punct(text: str, i: int): str {
+Punct(text: str, i: int): (kind: Kind, width: int) {
     b := text.Byte(i)
-    if b == b':' && i + 1 < text.Len() && text.Byte(i + 1) == b'=' { return ":=" }
-    if b == b'-' && i + 1 < text.Len() && text.Byte(i + 1) == b'>' { return "->" }
-    return match b {
-        b'(' { "(" }
-        b')' { ")" }
-        b'[' { "[" }
-        b']' { "]" }
-        b'{' { "{" }
-        b'}' { "}" }
-        b',' { "," }
-        b':' { ":" }
-        b'=' { "=" }
-        b';' { ";" }
-        _ { "Bad" }
+    if b == b':' && i + 1 < text.Len() && text.Byte(i + 1) == b'=' {
+        return (kind: .ColonEq, width: 2)
     }
+    if b == b'-' && i + 1 < text.Len() && text.Byte(i + 1) == b'>' {
+        return (kind: .Arrow, width: 2)
+    }
+    kind := match b {
+        b'(' { Kind.LParen }
+        b')' { Kind.RParen }
+        b'[' { Kind.LBracket }
+        b']' { Kind.RBracket }
+        b'{' { Kind.LBrace }
+        b'}' { Kind.RBrace }
+        b',' { Kind.Comma }
+        b':' { Kind.Colon }
+        b'=' { Kind.Eq }
+        b';' { Kind.Semi }
+        _ { Kind.Bad }
+    }
+    return (kind, width: 1)
 }
 
+// Stage 0 scans uppercase 0X/0O/0B prefixes as one Int token so the parser
+// reports a single lowercase-prefix E0101 diagnostic rather than splitting it.
 NumberEnd(text: str, i: int): int {
     if text.Byte(i) == b'0' && i + 1 < text.Len() {
         mark := text.Byte(i + 1)
@@ -178,8 +321,7 @@ NumberEnd(text: str, i: int): int {
     return e
 }
 
-// StringEnd is the byte after a one-line "..." . An unclosed quote still
-// ends at the line, and the token stays Str, as stage 0 does.
+// An unclosed one-line quote ends at the line break and stays Str, matching stage 0.
 StringEnd(text: str, i: int): int {
     var e := i + 1
     for e < text.Len() && text.Byte(e) != b'\n' {
@@ -206,54 +348,54 @@ IsDigit(b: u8): bool {
     return b >= b'0' && b <= b'9'
 }
 
-IsKeyword(word: str): bool {
+KeywordKind(word: str): ?Kind {
     return match word {
-        "asm" { true }
-        "become" { true }
-        "break" { true }
-        "const" { true }
-        "continue" { true }
-        "defer" { true }
-        "else" { true }
-        "ensures" { true }
-        "enum" { true }
-        "error" { true }
-        "export" { true }
-        "extern" { true }
-        "fail" { true }
-        "fn" { true }
-        "for" { true }
-        "gen" { true }
-        "go" { true }
-        "if" { true }
-        "impl" { true }
-        "import" { true }
-        "in" { true }
-        "interface" { true }
-        "invariant" { true }
-        "is" { true }
-        "linear" { true }
-        "match" { true }
-        "mut" { true }
-        "onerr" { true }
-        "quote" { true }
-        "requires" { true }
-        "return" { true }
-        "scope" { true }
-        "struct" { true }
-        "test" { true }
-        "try" { true }
-        "type" { true }
-        "unsafe" { true }
-        "var" { true }
-        "view" { true }
-        _ { false }
+        "asm" { some(.KwAsm) }
+        "become" { some(.KwBecome) }
+        "break" { some(.KwBreak) }
+        "const" { some(.KwConst) }
+        "continue" { some(.KwContinue) }
+        "defer" { some(.KwDefer) }
+        "else" { some(.KwElse) }
+        "ensures" { some(.KwEnsures) }
+        "enum" { some(.KwEnum) }
+        "error" { some(.KwError) }
+        "export" { some(.KwExport) }
+        "extern" { some(.KwExtern) }
+        "fail" { some(.KwFail) }
+        "fn" { some(.KwFn) }
+        "for" { some(.KwFor) }
+        "gen" { some(.KwGen) }
+        "go" { some(.KwGo) }
+        "if" { some(.KwIf) }
+        "impl" { some(.KwImpl) }
+        "import" { some(.KwImport) }
+        "in" { some(.KwIn) }
+        "interface" { some(.KwInterface) }
+        "invariant" { some(.KwInvariant) }
+        "is" { some(.KwIs) }
+        "linear" { some(.KwLinear) }
+        "match" { some(.KwMatch) }
+        "mut" { some(.KwMut) }
+        "onerr" { some(.KwOnerr) }
+        "quote" { some(.KwQuote) }
+        "requires" { some(.KwRequires) }
+        "return" { some(.KwReturn) }
+        "scope" { some(.KwScope) }
+        "struct" { some(.KwStruct) }
+        "test" { some(.KwTest) }
+        "try" { some(.KwTry) }
+        "type" { some(.KwType) }
+        "unsafe" { some(.KwUnsafe) }
+        "var" { some(.KwVar) }
+        "view" { some(.KwView) }
+        _ { none }
     }
 }
 
-At(tok: Token, kind: str, text: str) {
+At(source: str, tok: Token, kind: Kind, text: str) {
     Assert(tok.kind == kind)
-    Assert(tok.text == text)
+    Assert(Text(source, tok) == text)
 }
 
 test "empty input is only EOF" (sys: &System) {
@@ -261,7 +403,7 @@ test "empty input is only EOF" (sys: &System) {
     defer a.Free()
     toks := try Scan(&a, "")
     Assert(toks.Len() == 1)
-    At(toks[0], "EOF", "")
+    At("", toks[0], .Eof, "")
 }
 
 test "a keyword is itself, then Term, then EOF" (sys: &System) {
@@ -276,9 +418,10 @@ test "a keyword is itself, then Term, then EOF" (sys: &System) {
     for w in words {
         toks := try Scan(&a, w)
         Assert(toks.Len() == 3)
-        At(toks[0], w, w)
-        At(toks[1], "Term", "")
-        At(toks[2], "EOF", "")
+        Assert(toks[0].kind.Label() == w)
+        Assert(Text(w, toks[0]) == w)
+        At(w, toks[1], .Term, "")
+        At(w, toks[2], .Eof, "")
     }
 }
 
@@ -286,42 +429,46 @@ test "names, underscore, integers, string, colon" (sys: &System) {
     var a := try Arena.New(sys.heap)
     defer a.Free()
     plain := try Scan(&a, "int")
-    At(plain[0], "Ident", "int")
+    At("int", plain[0], .Ident, "int")
     under := try Scan(&a, "_")
-    At(under[0], "Underscore", "_")
+    At("_", under[0], .Underscore, "_")
     dec := try Scan(&a, "1_000")
-    At(dec[0], "Int", "1_000")
+    At("1_000", dec[0], .Int, "1_000")
     hex := try Scan(&a, "0xFF")
-    At(hex[0], "Int", "0xFF")
+    At("0xFF", hex[0], .Int, "0xFF")
     oct := try Scan(&a, "0o17")
-    At(oct[0], "Int", "0o17")
+    At("0o17", oct[0], .Int, "0o17")
     bin := try Scan(&a, "0b101")
-    At(bin[0], "Int", "0b101")
+    At("0b101", bin[0], .Int, "0b101")
     s := try Scan(&a, "\"hi\"")
-    At(s[0], "Str", "\"hi\"")
+    At("\"hi\"", s[0], .Str, "\"hi\"")
     open := try Scan(&a, "\"hi")
-    At(open[0], "Str", "\"hi")
-    bind := try Scan(&a, "n := 1")
-    At(bind[0], "Ident", "n")
-    At(bind[1], "Whitespace", " ")
-    At(bind[2], ":=", ":=")
-    At(bind[3], "Whitespace", " ")
-    At(bind[4], "Int", "1")
-    At(bind[5], "Term", "")
-    At(bind[6], "EOF", "")
+    At("\"hi", open[0], .Str, "\"hi")
+    bind_src := "n := 1"
+    bind := try Scan(&a, bind_src)
+    At(bind_src, bind[0], .Ident, "n")
+    At(bind_src, bind[1], .Whitespace, " ")
+    At(bind_src, bind[2], .ColonEq, ":=")
+    At(bind_src, bind[3], .Whitespace, " ")
+    At(bind_src, bind[4], .Int, "1")
+    At(bind_src, bind[5], .Term, "")
+    At(bind_src, bind[6], .Eof, "")
 }
 
 test "comments stop before the newline" (sys: &System) {
     var a := try Arena.New(sys.heap)
     defer a.Free()
-    line := try Scan(&a, "// note\n")
-    At(line[0], "Comment", "// note")
-    At(line[1], "Newline", "\n")
-    At(line[2], "EOF", "")
-    doc := try Scan(&a, "/// doc\n")
-    At(doc[0], "DocComment", "/// doc")
-    four := try Scan(&a, "//// x\n")
-    At(four[0], "Comment", "//// x")
+    line_src := "// note\n"
+    line := try Scan(&a, line_src)
+    At(line_src, line[0], .Comment, "// note")
+    At(line_src, line[1], .Newline, "\n")
+    At(line_src, line[2], .Eof, "")
+    doc_src := "/// doc\n"
+    doc := try Scan(&a, doc_src)
+    At(doc_src, doc[0], .DocComment, "/// doc")
+    four_src := "//// x\n"
+    four := try Scan(&a, four_src)
+    At(four_src, four[0], .Comment, "//// x")
 }
 
 test "slice punctuation and one bad byte" (sys: &System) {
@@ -330,26 +477,28 @@ test "slice punctuation and one bad byte" (sys: &System) {
     marks := ["(", ")", "[", "]", "{", "}", ",", ":"]
     for m in marks {
         toks := try Scan(&a, m)
-        At(toks[0], m, m)
+        Assert(toks[0].kind.Label() == m)
+        Assert(Text(m, toks[0]) == m)
     }
     bad := try Scan(&a, "@")
-    At(bad[0], "Bad", "@")
+    At("@", bad[0], .Bad, "@")
     pair := try Scan(&a, "@@")
-    At(pair[0], "Bad", "@")
-    At(pair[1], "Bad", "@")
+    At("@@", pair[0], .Bad, "@")
+    At("@@", pair[1], .Bad, "@")
     slash := try Scan(&a, "/")
-    At(slash[0], "Bad", "/")
+    At("/", slash[0], .Bad, "/")
 }
 
 test "parse punctuation and a complete unknown UTF-8 scalar" (sys: &System) {
-    toks := try Scan(sys.arena, "->;=é")
+    src := "->;=é"
+    toks := try Scan(sys.arena, src)
     Assert(toks.Len() == 6)
-    At(toks[0], "->", "->")
-    At(toks[1], ";", ";")
-    At(toks[2], "=", "=")
-    At(toks[3], "Bad", "é")
-    At(toks[4], "Term", "")
-    At(toks[5], "EOF", "")
+    At(src, toks[0], .Arrow, "->")
+    At(src, toks[1], .Semi, ";")
+    At(src, toks[2], .Eq, "=")
+    At(src, toks[3], .Bad, "é")
+    At(src, toks[4], .Term, "")
+    At(src, toks[5], .Eof, "")
 }
 
 test "a normalized line break ends the statement" (sys: &System) {
@@ -357,44 +506,44 @@ test "a normalized line break ends the statement" (sys: &System) {
     defer a.Free()
     text := try load.Normalize(&a, "a\r\nb")
     toks := try Scan(&a, text)
-    At(toks[0], "Ident", "a")
-    At(toks[1], "Term", "")
-    At(toks[2], "Newline", "\n")
-    At(toks[3], "Ident", "b")
-    At(toks[4], "Term", "")
-    At(toks[5], "EOF", "")
+    At(text, toks[0], .Ident, "a")
+    At(text, toks[1], .Term, "")
+    At(text, toks[2], .Newline, "\n")
+    At(text, toks[3], .Ident, "b")
+    At(text, toks[4], .Term, "")
+    At(text, toks[5], .Eof, "")
 }
 
 test "the answer fixture keeps every byte and the statement ends" (sys: &System) {
     var a := try Arena.New(sys.heap)
     defer a.Free()
-    text := try load.Read(&a, sys.io, ".lexfix/answer.mk")
-    toks := try Scan(&a, text)
+    file := try load.SourceFile.Open(&a, sys.io, 0, ".lexfix/answer.mk")
+    toks := try ScanFile(&a, &file)
     Assert(toks.Len() == 21)
-    At(toks[0], "export", "export")
-    At(toks[1], "Whitespace", " ")
-    At(toks[2], "Ident", "Answer")
-    At(toks[3], "(", "(")
-    At(toks[4], ")", ")")
-    At(toks[5], ":", ":")
-    At(toks[6], "Whitespace", " ")
-    At(toks[7], "Ident", "int")
-    At(toks[8], "Whitespace", " ")
-    At(toks[9], "{", "{")
-    At(toks[10], "Newline", "\n")
-    At(toks[11], "Whitespace", "    ")
-    At(toks[12], "return", "return")
-    At(toks[13], "Whitespace", " ")
-    At(toks[14], "Int", "1_000")
-    At(toks[15], "Term", "")
-    At(toks[16], "Newline", "\n")
-    At(toks[17], "}", "}")
-    At(toks[18], "Term", "")
-    At(toks[19], "Newline", "\n")
-    At(toks[20], "EOF", "")
+    At(file.text, toks[0], .KwExport, "export")
+    At(file.text, toks[1], .Whitespace, " ")
+    At(file.text, toks[2], .Ident, "Answer")
+    At(file.text, toks[3], .LParen, "(")
+    At(file.text, toks[4], .RParen, ")")
+    At(file.text, toks[5], .Colon, ":")
+    At(file.text, toks[6], .Whitespace, " ")
+    At(file.text, toks[7], .Ident, "int")
+    At(file.text, toks[8], .Whitespace, " ")
+    At(file.text, toks[9], .LBrace, "{")
+    At(file.text, toks[10], .Newline, "\n")
+    At(file.text, toks[11], .Whitespace, "    ")
+    At(file.text, toks[12], .KwReturn, "return")
+    At(file.text, toks[13], .Whitespace, " ")
+    At(file.text, toks[14], .Int, "1_000")
+    At(file.text, toks[15], .Term, "")
+    At(file.text, toks[16], .Newline, "\n")
+    At(file.text, toks[17], .RBrace, "}")
+    At(file.text, toks[18], .Term, "")
+    At(file.text, toks[19], .Newline, "\n")
+    At(file.text, toks[20], .Eof, "")
     var back := ""
     for i in 0..toks.Len() {
-        back = try a.Fmt("{back}{piece}", (piece: toks[i].text))
+        back = try a.Fmt("{back}{piece}", (piece: file.Slice(toks[i].span)))
     }
-    Assert(back == text)
+    Assert(back == file.text)
 }

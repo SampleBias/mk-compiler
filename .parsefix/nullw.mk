@@ -1,3 +1,0 @@
-Answer(): int {
-    return null
-}
