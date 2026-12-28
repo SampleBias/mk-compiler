@@ -2,7 +2,7 @@
 
 The Mk compiler, written in Mk.
 
-Status: **roadmap only**. No compiler source is in this repository. Nothing has been pushed. The gates are [docs/GATE-ROADMAP.md](docs/GATE-ROADMAP.md). The pin is [SPEC.lock](SPEC.lock).
+Status: **G3**. The package at this root is the compiler skeleton. `Main` prints the version line and does not parse Mk. Gates: [docs/GATE-ROADMAP.md](docs/GATE-ROADMAP.md). Pin: [SPEC.lock](SPEC.lock).
 
 The compiler this repository builds is an Mk 0.16 program. It compiles Mk. The goal is self-host: that program compiles its own source, and compiling it again is a fixed point (gate G13).
 

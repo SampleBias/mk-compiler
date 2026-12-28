@@ -1,6 +1,6 @@
 # Mk compiler gate roadmap
 
-Status of this document: **approved**. G0, G1, and G2 passed on 2026-12-28. G3 has not started. Date: 2026-12-28.
+Status of this document: **approved**. G0, G1, G2, and G3 passed on 2026-12-28. G4 is next. Date: 2026-12-28.
 
 Amended the same day: the product is a compiler written in Mk. The earlier draft, which set the product language to Go, is replaced by section 4.
 
@@ -254,7 +254,7 @@ Status values: `pending`, `active`, `passed`, `blocked`, `closed`.
 | G0 Framework | passed | `main` commit `cedad78`. Plan only. |
 | G1 Stage 0 toolchain | passed | `evidence/G1-toolchain.txt` |
 | G2 Stage 0 baseline | passed | `evidence/G2-baseline.txt` |
-| G3 Product skeleton | pending | Mk package, version line, built by stage 0 |
+| G3 Product skeleton | passed | `pkg.mk`, `src/main.mk`, version line below |
 | G4 Product smoke | pending | `scripts/gate-smoke.sh`, `evidence/G4-smoke.txt` |
 | G5 Acceptance ledger | pending | `docs/ACCEPTANCE.md`, `docs/CONTRACTS.md` |
 | G6 Load and lex | pending | Ledger rows for the load/lex slice, tests green |
@@ -336,6 +336,17 @@ Work, in this repository:
 3. Build it with `$MK_STAGE0 build`. Run the binary.
 
 Exit: the command, the stdout, and exit code 0 are written under G3 in this file in the same change that adds the package.
+
+Record: `mk new` refuses an existing directory, so the two files it writes sit at the repository root. The package name and the bin name are `mk`. On 2026-12-28:
+
+```sh
+/home/s4mpl3bi4s/.local/mk-stage0/mk fmt
+/home/s4mpl3bi4s/.local/mk-stage0/mk fmt --check
+/home/s4mpl3bi4s/.local/mk-stage0/mk build -o /tmp/mk-g3/mk
+/tmp/mk-g3/mk
+```
+
+Stdout: `source-language=mk stage0=b8fe652fa915`. Stderr empty. Exit code 0. `fmt --check` exited 0. The package does not parse Mk.
 
 Stop rule: no `.go` files. No copy of the stage 0 tree. The package does not parse Mk yet.
 
@@ -489,4 +500,4 @@ The approved sequence is:
 3. G2 on that binary.
 4. Stop and report G2 before G3 adds the first Mk file.
 
-G0, G1, and G2 are recorded. The stage 0 tree is untouched. The next edit that adds Mk source is G3.
+G0 through G3 are recorded. The stage 0 tree is untouched. The package at the repository root prints its version line and does not parse Mk. The next gate is G4.
