@@ -1,0 +1,63 @@
+# Spec pin for the Mk compiler program.
+# Gates read this file. Change it only by editing a gate, then recording the edit
+# in docs/GATE-ROADMAP.md.
+
+language: Mk
+language_version: 0.16.0
+syntax: 0.16 forms are the last planned syntax change. Longer spellings still compile at this pin. A later release rejects them with mk fix.
+
+# The compiler this repository builds.
+product: mk compiler written in Mk
+product_source_language: Mk
+product_source_version: 0.16.0
+product_goal: self-host. The Mk compiler compiles its own source. The fixed point is gate G13.
+
+# The existing Go compiler. It builds the product until G13, and it is the semantic oracle.
+stage0_implementation: Go
+stage0_role: bootstrap compiler and semantic oracle. Read-only. Not the product.
+stage0_repo: https://github.com/zerodayokay/Mk-Lang
+stage0_commit: b8fe652fa9153a7ceb4bcf3c7c3aa1e8c32137cd
+stage0_describe: v0.16.0-1-gb8fe652f
+stage0_commit_subject: "Known limits: a scheduler test on an overloaded Linux, and std.fs over a pending removal"
+stage0_local_tree: /home/s4mpl3bi4s/Mk-Lang
+stage0_local_remote: origin = https://github.com/zerodayokay/Mk-Lang.git
+stage0_license: MIT
+stage0_go: 1.27+
+
+# Names kept for gates written before the product/stage0 split. Same commit as stage0_commit.
+oracle_repo: https://github.com/zerodayokay/Mk-Lang
+oracle_commit: b8fe652fa9153a7ceb4bcf3c7c3aa1e8c32137cd
+
+fork_repo: https://github.com/SampleBias/Mk-Lang
+fork_commit: 7d05aef3821b
+fork_commit_date: 2026-11-27
+fork_status: older snapshot of stage 0. Not the product, and not the line we build.
+
+skill_repo: https://github.com/SampleBias/mk-skill
+skill_commit: 09c670aeed217dc1fc678510dd4855135dbe4a56
+skill_commit_date: 2026-12-27
+skill_install: /home/s4mpl3bi4s/.grok/skills/mk-lang
+skill_role: contract for writing the compiler's Mk source, and for Mk programs used as tests.
+
+llvm_requirement: 21 or newer
+llvm_usage: the product emits textual LLVM IR and runs clang, then lld. No opt, no llc, no linked LLVM library. Same external toolchain as stage 0.
+native_backend: stage 0 has internal/native for eligible dev packs. The product grows a native backend only after G13, at gate P2.
+
+host_measured: 2026-12-28
+host_clang: 23.1.5
+host_lld: LLD 23.1.5 at /usr/bin/ld.lld
+host_rustc: 1.97.0
+host_go: absent
+host_mk: absent
+host_zig: absent
+
+measured_at_stage0_commit:
+  internal_go_mk_md_files: 2464
+  internal_go_mk_md_lines: 683223
+  cmd_lines: 9337
+  std_go_mk_md_lines: 699923
+  tests_go_mk_md_lines: 123132
+  tools_go_mk_md_lines: 61568
+  doc_lines: 92368
+  compilerish_go_files: 3325
+  compilerish_go_lines: 961091

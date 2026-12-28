@@ -1,0 +1,6 @@
+# Gate logs and build scratch. Witness files under evidence/ are committed.
+evidence/logs/
+evidence/work/
+*.exe
+mk
+mk.exe
