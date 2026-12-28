@@ -2,7 +2,7 @@
 
 The Mk compiler, written in Mk.
 
-Status: **G5**. The package at this root is the compiler skeleton. Nothing is on the acceptance ledger yet. Gates: [docs/GATE-ROADMAP.md](docs/GATE-ROADMAP.md). Pin: [SPEC.lock](SPEC.lock). Ledger: [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
+Status: **G6**. The package loads one source file and lexes the fixture slice named in the ledger. Those rows are `in` for the fixture tests. Stage 0 does not dump tokens, so the rows are not a code comparison. Gates: [docs/GATE-ROADMAP.md](docs/GATE-ROADMAP.md). Pin: [SPEC.lock](SPEC.lock). Ledger: [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
 
 The compiler this repository builds is an Mk 0.16 program. It compiles Mk. The goal is self-host: that program compiles its own source, and compiling it again is a fixed point (gate G13).
 

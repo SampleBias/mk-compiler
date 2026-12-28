@@ -1,6 +1,6 @@
 # Mk compiler gate roadmap
 
-Status of this document: **approved**. G0 through G5 passed on 2026-12-28. G6 is next. Date: 2026-12-28.
+Status of this document: **approved**. G0 through G6 passed on 2026-12-28. G7 is next. Date: 2026-12-28.
 
 Amended the same day: the product is a compiler written in Mk. The earlier draft, which set the product language to Go, is replaced by section 4.
 
@@ -257,7 +257,7 @@ Status values: `pending`, `active`, `passed`, `blocked`, `closed`.
 | G3 Product skeleton | passed | `pkg.mk`, `src/main.mk`, version line below |
 | G4 Product smoke | passed | `scripts/gate-smoke.sh`, `evidence/G4-smoke.txt` |
 | G5 Acceptance ledger | passed | `docs/ACCEPTANCE.md`, `docs/CONTRACTS.md` |
-| G6 Load and lex | pending | Ledger rows for the load/lex slice, tests green |
+| G6 Load and lex | passed | `src/load`, `src/lex`, ledger rows for that slice |
 | G7 Parse | pending | Same E01xx/E12xx as stage 0 on the parse slice |
 | G8 Names and types | pending | Same E02xx/E03xx on that slice |
 | G9 MIR, borrow, comptime | pending | Same E04xx–E06xx and the comptime codes on that slice |
@@ -388,6 +388,18 @@ Exit: the new tests pass. `docs/ACCEPTANCE.md` gains load/lex rows. Those rows s
 
 Stop rule: the slice is the tokens the tests name. The lexer does not grow past the fixtures in this gate.
 
+Record: on 2026-12-28, from this repository:
+
+```sh
+/home/s4mpl3bi4s/.local/mk-stage0/mk fmt --check
+/home/s4mpl3bi4s/.local/mk-stage0/mk test
+scripts/gate-smoke.sh
+```
+
+`fmt --check` exited 0. `mk test` reported 8 passed, 0 failed: seven `src.lex` tests and `src.load` "CRLF and a lone CR become LF". The answer fixture is `.lexfix/answer.mk` (21 tokens, and concatenating the token text gives the file bytes). Smoke printed `gate=pass`. Both build hashes were `64dd1795f2def0b547dd1d42df0a55bd524c4d229006b56fd4fada03bc2c55f1`.
+
+The 39 keywords include `ensures`. A keyword's kind is its spelling. Term is in the token list. An unclosed one-line string stays `Str`. Punctuation named by the tests is `( ) [ ] { } , : :=`. One unknown byte, including `/` that does not start a comment, is one `Bad` token. Floats, characters, raw and multi-line strings, the operator table, and lexical diagnostics are outside the slice. The ledger rows are `in` for these fixture tests. Stage 0 has no token dump, so the rows are not a code comparison. Stage 0 was not modified.
+
 ### G7 — Parse
 
 Entry: G6 tests pass.
@@ -504,4 +516,4 @@ The approved sequence is:
 3. G2 on that binary.
 4. Stop and report G2 before G3 adds the first Mk file.
 
-G0 through G5 are recorded. The stage 0 tree is untouched. `scripts/gate-smoke.sh` is the inner loop. The ledger has no `in` row. The next gate is G6.
+G0 through G6 are recorded. The stage 0 tree is untouched. `scripts/gate-smoke.sh` is the inner loop. The ledger's load and lex rows are `in` for the fixture tests. The next gate is G7.
