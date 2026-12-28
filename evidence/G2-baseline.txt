@@ -1,0 +1,49 @@
+gate: G2
+date: 2026-12-28
+stage0_tree: /home/s4mpl3bi4s/Mk-Lang
+stage0_commit: b8fe652fa9153a7ceb4bcf3c7c3aa1e8c32137cd
+MK_STAGE0: /home/s4mpl3bi4s/.local/mk-stage0/mk
+go: go1.27.5 linux/amd64
+env: GOTOOLCHAIN=local CGO_ENABLED=0
+
+== 1. go test -count=1 -p 2 ./internal/archtest ==
+command: go test -count=1 -p 2 ./internal/archtest
+directory: /home/s4mpl3bi4s/Mk-Lang
+result: pass
+output: ok  	mk/internal/archtest	0.843s
+
+== 2. corpus doc/overview.md ==
+command: /home/s4mpl3bi4s/.local/mk-stage0/mk corpus --only "doc/overview.md:*"
+directory: /home/s4mpl3bi4s/Mk-Lang
+result: pass
+summary: 51 blocks: 44 ok, 3 parse, 4 reject
+summary: parsed: 51 of 51
+summary: pass 51, fail 0, pending 0 (listed 0)
+note: each block line in the tool output ended in PASS. Reject and parse blocks passed their verdicts.
+
+== 3. one tests/programs case ==
+program: tests/programs/hello.mk
+oracle_test: TestPrograms in internal/corpus/programs_test.go
+command: go test -count=1 -v -run '^(TestPrograms)$/^hello\.mk$' ./internal/corpus
+directory: /home/s4mpl3bi4s/Mk-Lang
+result: pass
+linux_dev: PASS TestPrograms/hello.mk/ok/x86_64-linux/dev
+linux_release: PASS TestPrograms/hello.mk/ok/x86_64-linux/release
+linux_two_args_dev: PASS TestPrograms/hello.mk/two-args/x86_64-linux/dev
+linux_two_args_release: PASS TestPrograms/hello.mk/two-args/x86_64-linux/release
+windows_cases: SKIP, reason from the test: no runner for x86_64-windows on linux/amd64
+package_result: ok  	mk/internal/corpus	3.099s
+
+== 4. failures seen on this host ==
+host-new: none
+
+oracle-known, not executed in this slice:
+- The pin commit subject names a scheduler test on an overloaded Linux.
+- The pin commit subject names std.fs over a pending removal.
+This slice did not run the scheduler tests or go test ./std. Those limits stay oracle-known and unobserved here. They are not host-new.
+
+skips, not failures:
+- tests/programs/hello.mk windows dev and release, both cases. The test skips them on linux/amd64.
+
+== gate verdict ==
+G2 passes. No unexplained host-new failure. G3 may start.

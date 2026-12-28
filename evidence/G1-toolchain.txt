@@ -1,0 +1,37 @@
+gate: G1
+date: 2026-12-28
+host: Linux 7.3.6-17-omarchy x86_64
+
+== go version ==
+go version go1.27.5 linux/amd64
+go_path: /home/s4mpl3bi4s/.local/go1.27.5/bin/go
+go_tarball_sha256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+
+== clang ==
+clang version 23.1.5
+
+== ld.lld ==
+LLD 23.1.5 (compatible with GNU linkers)
+
+== mk version ==
+MK_STAGE0: /home/s4mpl3bi4s/.local/mk-stage0/mk
+stage0_tree: /home/s4mpl3bi4s/Mk-Lang
+stage0_commit: b8fe652fa9153a7ceb4bcf3c7c3aa1e8c32137cd
+mk 0.16.0 commit b8fe652fa915
+mk build d3b89cba341cf9f8 (go1.27.5 linux/amd64)
+llvm tested 21 (supported 21 or newer)
+system views: 7 carried, from glibc 2.36, vulkan-headers unversioned, windows-sdk 10.0.28000.0 (mk sdk lists them and the system headers C imports read)
+LLVM 23.1.5 from /usr/bin (default location)
+  clang    /usr/bin/clang
+  lld-link /usr/bin/lld-link
+  ld.lld   /usr/bin/ld.lld
+  llvm-lib /usr/bin/llvm-lib
+  lld      /usr/bin/lld
+
+== hello world ==
+source: README.md program, written to /tmp/mk-g1/welcome.mk
+command: /home/s4mpl3bi4s/.local/mk-stage0/mk run /tmp/mk-g1/welcome.mk
+exit: 0
+stdout:
+hello Ada (admin), visit #42
+stderr: empty

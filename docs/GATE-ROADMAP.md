@@ -1,6 +1,6 @@
 # Mk compiler gate roadmap
 
-Status of this document: **draft, waiting for approval**. Date: 2026-12-28.
+Status of this document: **approved**. G0, G1, and G2 passed on 2026-12-28. G3 has not started. Date: 2026-12-28.
 
 Amended the same day: the product is a compiler written in Mk. The earlier draft, which set the product language to Go, is replaced by section 4.
 
@@ -251,9 +251,9 @@ Status values: `pending`, `active`, `passed`, `blocked`, `closed`.
 
 | Gate | Status | Exit artifact |
 |---|---|---|
-| G0 Framework | active | This file, `SPEC.lock`, skill installed, public repo exists, no source pushed |
-| G1 Stage 0 toolchain | pending | `evidence/G1-toolchain.txt` |
-| G2 Stage 0 baseline | pending | `evidence/G2-baseline.txt` |
+| G0 Framework | passed | `main` commit `cedad78`. Plan only. |
+| G1 Stage 0 toolchain | passed | `evidence/G1-toolchain.txt` |
+| G2 Stage 0 baseline | passed | `evidence/G2-baseline.txt` |
 | G3 Product skeleton | pending | Mk package, version line, built by stage 0 |
 | G4 Product smoke | pending | `scripts/gate-smoke.sh`, `evidence/G4-smoke.txt` |
 | G5 Acceptance ledger | pending | `docs/ACCEPTANCE.md`, `docs/CONTRACTS.md` |
@@ -285,6 +285,8 @@ Work:
 
 Exit: this file matches the tree. The remote exists and has no compiler history from us. The skill's `SKILL.md` name is `mk-lang`.
 
+Record: pushed to `https://github.com/SampleBias/mk-compiler` `main` as `cedad78` on 2026-12-28. That commit contains the plan and no compiler source.
+
 Stop rule: do not install Go, do not build stage 0, and do not add Mk compiler source during G0.
 
 ### G1 — Stage 0 toolchain
@@ -302,6 +304,8 @@ Work, on this machine, in `/home/s4mpl3bi4s/Mk-Lang` at the pin:
 
 Exit: `evidence/G1-toolchain.txt` contains the version records, the hello-world command, stdout, exit code 0, and the `MK_STAGE0` path.
 
+Record: `evidence/G1-toolchain.txt` on 2026-12-28. `MK_STAGE0` is `/home/s4mpl3bi4s/.local/mk-stage0/mk`. Go is `go1.27.5 linux/amd64`. `clang` and `ld.lld` are 23.1.5. Stage 0 prints `mk 0.16.0 commit b8fe652fa915` and finds LLVM 23.1.5 at `/usr/bin`. The README program exited 0 and printed `hello Ada (admin), visit #42`.
+
 Stop rule: a failed build is a G1 failure. We fix the toolchain. We do not edit stage 0.
 
 ### G2 — Stage 0 baseline
@@ -316,6 +320,8 @@ Work, on the untouched pin, using `$MK_STAGE0`:
 4. Read the pin's known-limits note. List any test this host sees fail. Label each line `oracle-known` or `host-new`.
 
 Exit: `evidence/G2-baseline.txt` with commands, pass or fail, and the labeled list. `host-new` failures block G3 until they are explained as environment.
+
+Record: `evidence/G2-baseline.txt` on 2026-12-28. `go test ./internal/archtest` passed. `mk corpus --only "doc/overview.md:*"` passed 51 of 51. `TestPrograms/hello.mk` passed its four Linux cases and skipped its Windows cases because this host is `linux/amd64`. No `host-new` failure. The pin's scheduler and `std.fs` limits were not in this slice.
 
 Stop rule: do not edit stage 0 to make G2 green.
 
@@ -483,4 +489,4 @@ The approved sequence is:
 3. G2 on that binary.
 4. Stop and report G2 before G3 adds the first Mk file.
 
-Until that approval, the tree on disk is local, the GitHub repository is empty, and the stage 0 tree is untouched.
+G0, G1, and G2 are recorded. The stage 0 tree is untouched. The next edit that adds Mk source is G3.
