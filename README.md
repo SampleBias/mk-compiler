@@ -2,7 +2,7 @@
 
 The Mk compiler, written in Mk.
 
-Status: **G4**. The package at this root is the compiler skeleton. `scripts/gate-smoke.sh` builds it with stage 0 and checks the version line. Gates: [docs/GATE-ROADMAP.md](docs/GATE-ROADMAP.md). Pin: [SPEC.lock](SPEC.lock).
+Status: **G5**. The package at this root is the compiler skeleton. Nothing is on the acceptance ledger yet. Gates: [docs/GATE-ROADMAP.md](docs/GATE-ROADMAP.md). Pin: [SPEC.lock](SPEC.lock). Ledger: [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
 
 The compiler this repository builds is an Mk 0.16 program. It compiles Mk. The goal is self-host: that program compiles its own source, and compiling it again is a fixed point (gate G13).
 

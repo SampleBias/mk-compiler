@@ -1,6 +1,6 @@
 # Mk compiler gate roadmap
 
-Status of this document: **approved**. G0 through G4 passed on 2026-12-28. G5 is next. Date: 2026-12-28.
+Status of this document: **approved**. G0 through G5 passed on 2026-12-28. G6 is next. Date: 2026-12-28.
 
 Amended the same day: the product is a compiler written in Mk. The earlier draft, which set the product language to Go, is replaced by section 4.
 
@@ -256,7 +256,7 @@ Status values: `pending`, `active`, `passed`, `blocked`, `closed`.
 | G2 Stage 0 baseline | passed | `evidence/G2-baseline.txt` |
 | G3 Product skeleton | passed | `pkg.mk`, `src/main.mk`, version line below |
 | G4 Product smoke | passed | `scripts/gate-smoke.sh`, `evidence/G4-smoke.txt` |
-| G5 Acceptance ledger | pending | `docs/ACCEPTANCE.md`, `docs/CONTRACTS.md` |
+| G5 Acceptance ledger | passed | `docs/ACCEPTANCE.md`, `docs/CONTRACTS.md` |
 | G6 Load and lex | pending | Ledger rows for the load/lex slice, tests green |
 | G7 Parse | pending | Same E01xx/E12xx as stage 0 on the parse slice |
 | G8 Names and types | pending | Same E02xx/E03xx on that slice |
@@ -375,6 +375,8 @@ Work:
 2. `docs/CONTRACTS.md` with four pointers: the skill commit, `stage0_commit`, this roadmap, and `docs/ACCEPTANCE.md`.
 
 Exit: both files exist and name `stage0_commit` and `skill_commit`.
+
+Record: `docs/ACCEPTANCE.md` has the five columns and no `in` row. `docs/CONTRACTS.md` names skill `09c670aeed217dc1fc678510dd4855135dbe4a56`, stage 0 `b8fe652fa9153a7ceb4bcf3c7c3aa1e8c32137cd`, this roadmap, the ledger, and smoke commit `ce4255ef1fdbb7344276283f37f3879c2c4e2168`.
 
 ### G6 — Load and lex
 
@@ -502,4 +504,4 @@ The approved sequence is:
 3. G2 on that binary.
 4. Stop and report G2 before G3 adds the first Mk file.
 
-G0 through G4 are recorded. The stage 0 tree is untouched. `scripts/gate-smoke.sh` is the inner loop. The next gate is G5.
+G0 through G5 are recorded. The stage 0 tree is untouched. `scripts/gate-smoke.sh` is the inner loop. The ledger has no `in` row. The next gate is G6.
