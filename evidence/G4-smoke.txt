@@ -1,0 +1,13 @@
+root=/home/s4mpl3bi4s/mk-compiler
+MK_STAGE0=/home/s4mpl3bi4s/.local/mk-stage0/mk
+command: /home/s4mpl3bi4s/.local/mk-stage0/mk build -o /home/s4mpl3bi4s/.cache/rust-tmp/tmp.xJdg0MFBww/mk
+build_1_exit=0
+command: /home/s4mpl3bi4s/.cache/rust-tmp/tmp.xJdg0MFBww/mk
+run_exit=0
+stdout=source-language=mk stage0=b8fe652fa915
+go_files=none
+command: /home/s4mpl3bi4s/.local/mk-stage0/mk build -o /home/s4mpl3bi4s/.cache/rust-tmp/tmp.ZyElkMwJQo/mk
+build_2_exit=0
+hash_1=64dd1795f2def0b547dd1d42df0a55bd524c4d229006b56fd4fada03bc2c55f1  /home/s4mpl3bi4s/.cache/rust-tmp/tmp.xJdg0MFBww/mk
+hash_2=64dd1795f2def0b547dd1d42df0a55bd524c4d229006b56fd4fada03bc2c55f1  /home/s4mpl3bi4s/.cache/rust-tmp/tmp.ZyElkMwJQo/mk
+gate=pass

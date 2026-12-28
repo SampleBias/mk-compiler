@@ -1,6 +1,6 @@
 # Mk compiler gate roadmap
 
-Status of this document: **approved**. G0, G1, G2, and G3 passed on 2026-12-28. G4 is next. Date: 2026-12-28.
+Status of this document: **approved**. G0 through G4 passed on 2026-12-28. G5 is next. Date: 2026-12-28.
 
 Amended the same day: the product is a compiler written in Mk. The earlier draft, which set the product language to Go, is replaced by section 4.
 
@@ -255,7 +255,7 @@ Status values: `pending`, `active`, `passed`, `blocked`, `closed`.
 | G1 Stage 0 toolchain | passed | `evidence/G1-toolchain.txt` |
 | G2 Stage 0 baseline | passed | `evidence/G2-baseline.txt` |
 | G3 Product skeleton | passed | `pkg.mk`, `src/main.mk`, version line below |
-| G4 Product smoke | pending | `scripts/gate-smoke.sh`, `evidence/G4-smoke.txt` |
+| G4 Product smoke | passed | `scripts/gate-smoke.sh`, `evidence/G4-smoke.txt` |
 | G5 Acceptance ledger | pending | `docs/ACCEPTANCE.md`, `docs/CONTRACTS.md` |
 | G6 Load and lex | pending | Ledger rows for the load/lex slice, tests green |
 | G7 Parse | pending | Same E01xx/E12xx as stage 0 on the parse slice |
@@ -362,6 +362,8 @@ Work: add `scripts/gate-smoke.sh`. It stops on the first failure.
 4. Build twice in two directories and record both hashes. They may differ at G4, because stage 0's determinism witness is G12 and the product's is G13. The script stores the hashes and does not require they match yet.
 
 Exit: `evidence/G4-smoke.txt` shows the required version line and exit code 0.
+
+Record: `scripts/gate-smoke.sh` on 2026-12-28. Stdout was `source-language=mk stage0=b8fe652fa915`. `run_exit=0`. No `.go` file in the package. The two build hashes were equal: `64dd1795f2def0b547dd1d42df0a55bd524c4d229006b56fd4fada03bc2c55f1`. Equality is recorded and not required.
 
 ### G5 — Acceptance ledger and contracts
 
@@ -500,4 +502,4 @@ The approved sequence is:
 3. G2 on that binary.
 4. Stop and report G2 before G3 adds the first Mk file.
 
-G0 through G3 are recorded. The stage 0 tree is untouched. The package at the repository root prints its version line and does not parse Mk. The next gate is G4.
+G0 through G4 are recorded. The stage 0 tree is untouched. `scripts/gate-smoke.sh` is the inner loop. The next gate is G5.
