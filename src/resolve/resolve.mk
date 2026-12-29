@@ -27,16 +27,21 @@ export view struct Resolution {
     export sym_used: List[bool]
 }
 
+struct FoldedEntry {
+    sym: int
+    count: int
+}
+
 struct Scope {
     exact: Map[str, int]
-    folded: Map[str, int]
+    folded: Map[str, FoldedEntry]
     parent: ?int
 }
 
 struct Resolver {
     tokens: []lex.Token
     module_exact: Map[str, int]
-    module_folded: Map[str, int]
+    module_folded: Map[str, FoldedEntry]
     scopes: List[Scope]
 }
 
@@ -62,7 +67,7 @@ const PreludeNames = [
     "Type", "TypeKind", "Utf8Error", "Variant", "Words", "WriteError", "Writer",
 ]
 
-/// Resolves declarations and value references into dense symbol IDs, recording errors in diags.
+/// Resolves declarations, nested block scopes, and calls into dense symbol IDs.
 export File(
     a: &Arena,
     file: &load.SourceFile,
@@ -90,7 +95,7 @@ export File(
     var r := Resolver(
         tokens,
         module_exact: Map[str, int].New(a),
-        module_folded: Map[str, int].New(a),
+        module_folded: Map[str, FoldedEntry].New(a),
         scopes: List[Scope].New(a),
     )
     r.FileLoop(a, file.text, ast, mut res, diags) else e {
@@ -132,29 +137,86 @@ Resolver.FileLoop(
                 diags,
             )
         }
-        for si in f.stmts_start..f.stmts_start + f.stmts_len {
-            match ast.stmts[si] {
-                .Bind(name_tok, init, mutable, span: _) {
-                    // Check name validity before resolving the initializer, then bind
-                    // after so `x := x` rejects `x` as unknown rather than self-referential.
-                    key := try self.CheckLocalDecl(a, source, fn_scope, name_tok, diags)
-                    try self.BindExpr(a, source, res, fn_scope, ast, init, diags)
-                    sym := try self.BindLocalSymbol(
+        try self.ResolveStmts(a, source, res, fn_scope, ast, f.stmts_start, f.stmts_len, diags)
+    }
+}
+
+Resolver.ResolveStmts(
+    mut self,
+    a: &Arena,
+    source: str,
+    res: mut Resolution,
+    scope_id: int,
+    ast: &parse.Ast,
+    start: int,
+    len: int,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!void {
+    for si in ast.StmtSlice(start, len) {
+        match ast.stmts[si] {
+            .Bind(name_tok, type_tok: _, init, mutable, span: _) {
+                // Check name validity before resolving the initializer, then bind
+                // after so `x := x` rejects `x` as unknown rather than self-referential.
+                key := try self.CheckLocalDecl(a, source, scope_id, name_tok, diags)
+                if init_id := init {
+                    try self.BindExpr(a, source, res, scope_id, ast, init_id, false, diags)
+                }
+                sym := try self.BindLocalSymbol(
+                    a,
+                    source,
+                    res,
+                    scope_id,
+                    .Local,
+                    name_tok,
+                    key,
+                    mutable,
+                )
+                res.stmt_syms[si] = sym
+            }
+            .Assign(target_tok, op: _, value, span: _) {
+                try self.BindExpr(a, source, res, scope_id, ast, value, false, diags)
+                res.stmt_syms[si] = try self.BindTarget(a, source, res, scope_id, target_tok, diags)
+            }
+            .Discard(value, span: _) {
+                try self.BindExpr(a, source, res, scope_id, ast, value, false, diags)
+            }
+            .ExprStmt(expr, span: _) {
+                try self.BindExpr(a, source, res, scope_id, ast, expr, false, diags)
+            }
+            .If(cond, then_start, then_len, else_start, else_len, span: _) {
+                try self.BindExpr(a, source, res, scope_id, ast, cond, false, diags)
+                then_scope := try self.PushScope(a, some(scope_id))
+                try self.ResolveStmts(a, source, res, then_scope, ast, then_start, then_len, diags)
+                if else_len > 0 {
+                    else_scope := try self.PushScope(a, some(scope_id))
+                    try self.ResolveStmts(
                         a,
                         source,
                         res,
-                        fn_scope,
-                        .Local,
-                        name_tok,
-                        key,
-                        mutable,
+                        else_scope,
+                        ast,
+                        else_start,
+                        else_len,
+                        diags,
                     )
-                    res.stmt_syms[si] = sym
                 }
-                .Return(keyword_tok: _, value, span: _) {
-                    if expr_id := value {
-                        try self.BindExpr(a, source, res, fn_scope, ast, expr_id, diags)
-                    }
+            }
+            .Loop(cond, body_start, body_len, span: _) {
+                if cid := cond {
+                    try self.BindExpr(a, source, res, scope_id, ast, cid, false, diags)
+                }
+                body_scope := try self.PushScope(a, some(scope_id))
+                try self.ResolveStmts(a, source, res, body_scope, ast, body_start, body_len, diags)
+            }
+            .Block(stmts_start, stmts_len, span: _) {
+                child := try self.PushScope(a, some(scope_id))
+                try self.ResolveStmts(a, source, res, child, ast, stmts_start, stmts_len, diags)
+            }
+            .Break(keyword_tok: _, span: _) {}
+            .Continue(keyword_tok: _, span: _) {}
+            .Return(keyword_tok: _, value, span: _) {
+                if expr_id := value {
+                    try self.BindExpr(a, source, res, scope_id, ast, expr_id, false, diags)
                 }
             }
         }
@@ -165,7 +227,7 @@ Resolver.PushScope(mut self, a: &Arena, parent: ?int): OutOfMemory!int {
     id := self.scopes.Len()
     try self.scopes.Push(Scope(
         exact: Map[str, int].New(a),
-        folded: Map[str, int].New(a),
+        folded: Map[str, FoldedEntry].New(a),
         parent,
     ))
     return id
@@ -181,14 +243,19 @@ Resolver.LookupExact(&self, scope_id: int, name: &str): ?int {
     return none
 }
 
-Resolver.LookupFolded(&self, scope_id: int, key: &str): ?int {
+Resolver.LookupFolded(&self, scope_id: int, key: &str): (sym: ?int, count: int) {
     var cur: ?int = some(scope_id)
+    var first: ?int = none
+    var total := 0
     for {
         id := cur else break
-        if found := self.scopes[id].folded.Get(key) { return some(*found) }
+        if found := self.scopes[id].folded.Get(key) {
+            if first.IsNone() { first = some(found.sym) }
+            total += found.count
+        }
         cur = self.scopes[id].parent
     }
-    return none
+    return (sym: first, count: total)
 }
 
 Resolver.AddSymbol(
@@ -223,7 +290,7 @@ Resolver.DeclareModule(
         try diags.Push(
             .Names,
             "unsupported",
-            "name outside the G8 slice",
+            "name outside the G9a slice",
             self.tokens[name_tok].span,
         )
         fail Stop
@@ -250,8 +317,11 @@ Resolver.DeclareModule(
         // Dup keeps temporary map keys arena-owned so File needs no *file into a clause.
         try self.module_exact.Set(try a.Dup(name), sym)
     }
-    if !self.module_folded.Has(&key) {
-        try self.module_folded.Set(key, sym)
+    if prev := self.module_folded.Get(&key) {
+        next := FoldedEntry(sym: prev.sym, count: prev.count + 1)
+        try self.module_folded.Set(key, next)
+    } else {
+        try self.module_folded.Set(key, FoldedEntry(sym, count: 1))
     }
     return sym
 }
@@ -284,13 +354,13 @@ Resolver.CheckLocalDecl(
         try diags.Push(
             .Names,
             "unsupported",
-            "name outside the G8 slice",
+            "name outside the G9a slice",
             self.tokens[name_tok].span,
         )
         fail Stop
     }
     key := try Fold(a, name)
-    if self.LookupFolded(scope_id, &key).IsSome() {
+    if self.LookupFolded(scope_id, &key).count > 0 {
         try diags.Push(
             .Names,
             "E0206",
@@ -325,10 +395,35 @@ Resolver.BindLocalSymbol(
     name := lex.Text(source, self.tokens[name_tok])
     sym := try self.AddSymbol(res, kind, name_tok, mutable)
     try self.scopes[scope_id].exact.Set(try a.Dup(name), sym)
-    if !self.scopes[scope_id].folded.Has(&key) {
-        try self.scopes[scope_id].folded.Set(key, sym)
+    if prev := self.scopes[scope_id].folded.Get(&key) {
+        next := FoldedEntry(sym: prev.sym, count: prev.count + 1)
+        try self.scopes[scope_id].folded.Set(key, next)
+    } else {
+        try self.scopes[scope_id].folded.Set(key, FoldedEntry(sym, count: 1))
     }
     return sym
+}
+
+Resolver.BindTarget(
+    &self,
+    a: &Arena,
+    source: str,
+    res: mut Resolution,
+    scope_id: int,
+    target_tok: int,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!int {
+    tok := self.tokens[target_tok]
+    return try self.ResolveName(
+        a,
+        source,
+        res,
+        scope_id,
+        lex.Text(source, tok),
+        tok.span,
+        false,
+        diags,
+    )
 }
 
 Resolver.BindExpr(
@@ -339,55 +434,96 @@ Resolver.BindExpr(
     scope_id: int,
     ast: &parse.Ast,
     expr_id: int,
+    as_callee: bool,
     diags: mut diag.DiagList,
 ): Stop|OutOfMemory!void {
-    if ast.exprs[expr_id] is .Name(tok, span) {
-        name := lex.Text(source, self.tokens[tok])
-        if sym := self.LookupExact(scope_id, &name) {
+    match ast.exprs[expr_id] {
+        .Name(tok, span) {
+            name := lex.Text(source, self.tokens[tok])
+            sym := try self.ResolveName(a, source, res, scope_id, name, span, as_callee, diags)
             res.expr_targets[expr_id] = sym
-            res.sym_used[sym] = true
-            return
         }
-        if self.module_exact.Has(&name) {
-            try diags.Push(.Names, "unsupported", "name outside the G8 slice", span)
-            fail Stop
+        .Integer(tok: _, value: _, span: _) {}
+        .Boolean(tok: _, value: _, span: _) {}
+        .Group(inner, span: _) {
+            try self.BindExpr(a, source, res, scope_id, ast, inner, false, diags)
         }
-        key := try Fold(a, name)
-        builtin := BuiltinName(name, key)
-        if builtin == name {
-            try diags.Push(.Names, "unsupported", "name outside the G8 slice", span)
-            fail Stop
+        .Unary(op: _, op_tok: _, operand, span: _) {
+            try self.BindExpr(a, source, res, scope_id, ast, operand, false, diags)
         }
-        local_folded := self.LookupFolded(scope_id, &key)
-        decl_folded := self.module_folded.Get(&key)
-        if local_folded.IsSome() || decl_folded.IsSome() {
-            if local_folded.IsSome() != decl_folded.IsSome() && builtin == "" {
-                try diags.Push(
-                    .Names,
-                    "E0207",
-                    "incorrect spelling or casing for this name",
-                    span,
-                )
-                return
+        .Binary(op: _, op_tok: _, lhs, rhs, span: _) {
+            try self.BindExpr(a, source, res, scope_id, ast, lhs, false, diags)
+            try self.BindExpr(a, source, res, scope_id, ast, rhs, false, diags)
+        }
+        .Call(callee, args_start, args_len, span: _) {
+            try self.BindExpr(a, source, res, scope_id, ast, callee, true, diags)
+            for arg_id in ast.ExprSlice(args_start, args_len) {
+                try self.BindExpr(a, source, res, scope_id, ast, arg_id, false, diags)
             }
-            try diags.Push(.Names, "E0201", "unknown name", span)
-            return
         }
-        if builtin == "true" || builtin == "false" {
+    }
+}
+
+Resolver.ResolveName(
+    &self,
+    a: &Arena,
+    source: str,
+    res: mut Resolution,
+    scope_id: int,
+    name: str,
+    span: load.Span,
+    allow_fn: bool,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!int {
+    if sym := self.LookupExact(scope_id, &name) {
+        res.sym_used[sym] = true
+        return sym
+    }
+    if fn_sym := self.module_exact.Get(&name) {
+        if allow_fn {
+            res.sym_used[*fn_sym] = true
+            return *fn_sym
+        }
+        try diags.Push(.Names, "unsupported", "name outside the G9a slice", span)
+        fail Stop
+    }
+    key := try Fold(a, name)
+    builtin := BuiltinName(name, key)
+    if builtin == name {
+        try diags.Push(.Names, "unsupported", "name outside the G9a slice", span)
+        fail Stop
+    }
+    local_folded := self.LookupFolded(scope_id, &key)
+    decl_count := if d := self.module_folded.Get(&key) { d.count } else { 0 }
+    total_folded := local_folded.count + decl_count
+    if total_folded > 0 {
+        if total_folded == 1 && builtin == "" {
             try diags.Push(
                 .Names,
                 "E0207",
                 "incorrect spelling or casing for this name",
                 span,
             )
-            return
-        }
-        if builtin != "" || name == "nil" || name == "null" {
-            try diags.Push(.Names, "unsupported", "name outside the G8 slice", span)
-            fail Stop
+            return -1
         }
         try diags.Push(.Names, "E0201", "unknown name", span)
+        return -1
     }
+    if builtin == "true" || builtin == "false" {
+        try diags.Push(
+            .Names,
+            "E0207",
+            "incorrect spelling or casing for this name",
+            span,
+        )
+        return -1
+    }
+    if builtin != "" || name == "nil" || name == "null" {
+        try diags.Push(.Names, "unsupported", "name outside the G9a slice", span)
+        fail Stop
+    }
+    try diags.Push(.Names, "E0201", "unknown name", span)
+    return -1
 }
 
 Fold(a: &Arena, name: str): OutOfMemory!str from a {
@@ -424,8 +560,8 @@ BuiltinName(name: str, key: str): str {
     return folded
 }
 
-test "each function resolves its own parameters, locals, and mutability" (sys: &System) {
-    src := "First(n: int): int {\n    var x := n\n    return x\n}\nSecond(n: int): int { return n }\n"
+test "each function resolves its own parameters, locals, calls, and mutability" (sys: &System) {
+    src := "First(n: int): int {\n    var x := n\n    return x\n}\nSecond(n: int): int { return First(n) }\n"
     file := try load.SourceFile.New(sys.arena, 0, "t.mk", src)
     tokens := try lex.ScanFile(sys.arena, &file)
     var diags := diag.DiagList.New(sys.arena)
@@ -435,19 +571,25 @@ test "each function resolves its own parameters, locals, and mutability" (sys: &
 
     first := &ast.functions[0]
     second := &ast.functions[1]
-    if ast.stmts[first.stmts_start] is .Bind(name_tok: _, init, mutable: _, span: _),
-        ast.stmts[first.stmts_start + 1] is .Return(
-            keyword_tok: _,
-            value: some(first_ret),
-            span: _,
-        ),
-        ast.stmts[second.stmts_start] is .Return(keyword_tok: _, value: some(second_ret), span: _) {
+    f_stmts := ast.StmtSlice(first.stmts_start, first.stmts_len)
+    s_stmts := ast.StmtSlice(second.stmts_start, second.stmts_len)
+    if ast.stmts[f_stmts[0]] is .Bind(
+        name_tok: _,
+        type_tok: _,
+        init: some(init),
+        mutable: _,
+        span: _,
+    ),
+        ast.stmts[f_stmts[1]] is .Return(keyword_tok: _, value: some(first_ret), span: _),
+        ast.stmts[s_stmts[0]] is .Return(keyword_tok: _, value: some(call_id), span: _),
+        ast.exprs[call_id] is .Call(callee, args_start, args_len: 1, span: _) {
         first_param := res.param_syms[first.params_start]
-        local_sym := res.stmt_syms[first.stmts_start]
+        local_sym := res.stmt_syms[f_stmts[0]]
         second_param := res.param_syms[second.params_start]
         Assert(res.expr_targets[init] == first_param)
         Assert(res.expr_targets[first_ret] == local_sym)
-        Assert(res.expr_targets[second_ret] == second_param)
+        Assert(res.expr_targets[callee] == res.func_syms[0])
+        Assert(res.expr_targets[ast.expr_lists[args_start]] == second_param)
         Assert(res.sym_used[local_sym])
         Assert(res.symbols[local_sym].mutable)
         Assert(!res.symbols[first_param].mutable)
@@ -456,7 +598,7 @@ test "each function resolves its own parameters, locals, and mutability" (sys: &
     }
 }
 
-test "shadowing, invalid spelling, and multi-error collection match stage 0" (sys: &System) {
+test "shadowing, invalid spelling, 3-way ambiguity, and multi-error collection match stage 0" (sys: &System) {
     fwd_file := try load.SourceFile.New(
         sys.arena,
         0,
@@ -493,6 +635,19 @@ test "shadowing, invalid spelling, and multi-error collection match stage 0" (sy
     _ = try File(sys.arena, &shadow_old, sold_toks[..], &sold_ast, mut sold_diags)
     Assert(sold_diags.Len() == 1 && sold_diags.Items()[0].code == "E0206")
 
+    three_way := try load.SourceFile.New(
+        sys.arena,
+        0,
+        "amb.mk",
+        "F(next_id: int): int {\n    nextid := 1\n    return NEXT_ID\n}\n",
+    )
+    tw_toks := try lex.ScanFile(sys.arena, &three_way)
+    var tw_diags := diag.DiagList.New(sys.arena)
+    tw_ast := try parse.File(sys.arena, &three_way, tw_toks[..], mut tw_diags)
+    _ = try File(sys.arena, &three_way, tw_toks[..], &tw_ast, mut tw_diags)
+    Assert(tw_diags.Len() == 2)
+    Assert(tw_diags.Items()[0].code == "E0206" && tw_diags.Items()[1].code == "E0201")
+
     shadow_bad := try load.SourceFile.New(
         sys.arena,
         0,
@@ -518,7 +673,12 @@ test "shadowing, invalid spelling, and multi-error collection match stage 0" (sy
     _ = try File(sys.arena, &bad_local, bl_toks[..], &bl_ast, mut bl_diags)
     Assert(bl_diags.Len() == 1 && bl_diags.Items()[0].code == "E0207")
 
-    bad_param := try load.SourceFile.New(sys.arena, 0, "bp.mk", "F(Bad: int): int { return Bad }\n")
+    bad_param := try load.SourceFile.New(
+        sys.arena,
+        0,
+        "bp.mk",
+        "F(Bad: int): int { return Bad }\n",
+    )
     bp_toks := try lex.ScanFile(sys.arena, &bad_param)
     var bp_diags := diag.DiagList.New(sys.arena)
     bp_ast := try parse.File(sys.arena, &bad_param, bp_toks[..], mut bp_diags)
@@ -550,54 +710,24 @@ test "shadowing, invalid spelling, and multi-error collection match stage 0" (sy
     _ = try File(sys.arena, &two_file, two_toks[..], &two_ast, mut two_diags)
     Assert(two_diags.Len() == 2)
     Assert(two_diags.Items()[0].code == "E0201" && two_diags.Items()[1].code == "E0201")
-
-    same_file := try load.SourceFile.New(
-        sys.arena,
-        0,
-        "same.mk",
-        "F(): int {\n    f := 1\n    return f\n}\n",
-    )
-    same_toks := try lex.ScanFile(sys.arena, &same_file)
-    var same_diags := diag.DiagList.New(sys.arena)
-    same_ast := try parse.File(sys.arena, &same_file, same_toks[..], mut same_diags)
-    _ = try File(sys.arena, &same_file, same_toks[..], &same_ast, mut same_diags)
-    Assert(!same_diags.HasErrors())
 }
 
-test "lexical scope chain resolves outer bindings and detects inner shadowing" (sys: &System) {
-    src := "outer_val inner_val outerval"
-    toks := try lex.Scan(sys.arena, src)
-    var res := Resolution(
-        symbols: List[Symbol].New(sys.arena),
-        func_syms: List[int].New(sys.arena),
-        param_syms: List[int].New(sys.arena),
-        stmt_syms: List[int].New(sys.arena),
-        expr_targets: List[int].New(sys.arena),
-        sym_used: List[bool].New(sys.arena),
-    )
-    var r := Resolver(
-        tokens: toks[..],
-        module_exact: Map[str, int].New(sys.arena),
-        module_folded: Map[str, int].New(sys.arena),
-        scopes: List[Scope].New(sys.arena),
-    )
-    var diags := diag.DiagList.New(sys.arena)
-    outer := try r.PushScope(sys.arena, none)
-    inner := try r.PushScope(sys.arena, some(outer))
-    outer_sym := try r.DeclareLocal(sys.arena, src, mut res, outer, .Local, 0, false, mut diags)
-    inner_sym := try r.DeclareLocal(sys.arena, src, mut res, inner, .Local, 2, true, mut diags)
-    Assert(!diags.HasErrors())
+test "sibling blocks isolate locals while nested blocks inherit and forbid shadowing" (sys: &System) {
+    ok_src := "F(c: bool): int {\n    var total := 0\n    if c {\n        step := 2\n        total += step\n    } else {\n        step := 3\n        total += step\n    }\n    return total\n}\n"
+    ok_file := try load.SourceFile.New(sys.arena, 0, "blk.mk", ok_src)
+    ok_toks := try lex.ScanFile(sys.arena, &ok_file)
+    var ok_diags := diag.DiagList.New(sys.arena)
+    ok_ast := try parse.File(sys.arena, &ok_file, ok_toks[..], mut ok_diags)
+    _ = try File(sys.arena, &ok_file, ok_toks[..], &ok_ast, mut ok_diags)
+    Assert(!ok_diags.HasErrors())
 
-    outer_name := "outer_val"
-    inner_name := "inner_val"
-    outer_key := "outerval"
-    Assert((r.LookupExact(inner, &outer_name) else { -1 }) == outer_sym)
-    Assert((r.LookupExact(inner, &inner_name) else { -1 }) == inner_sym)
-    Assert(r.LookupExact(outer, &inner_name).IsNone())
-    Assert((r.LookupFolded(inner, &outer_key) else { -1 }) == outer_sym)
-
-    _ = try r.DeclareLocal(sys.arena, src, mut res, inner, .Local, 4, false, mut diags)
-    Assert(diags.Len() == 1 && diags.Items()[0].code == "E0206")
+    bad_src := "F(c: bool): int {\n    outer := 1\n    if c {\n        outer := 2\n        return outer\n    }\n    return outer\n}\n"
+    bad_file := try load.SourceFile.New(sys.arena, 0, "sh.mk", bad_src)
+    bad_toks := try lex.ScanFile(sys.arena, &bad_file)
+    var bad_diags := diag.DiagList.New(sys.arena)
+    bad_ast := try parse.File(sys.arena, &bad_file, bad_toks[..], mut bad_diags)
+    _ = try File(sys.arena, &bad_file, bad_toks[..], &bad_ast, mut bad_diags)
+    Assert(bad_diags.Len() == 1 && bad_diags.Items()[0].code == "E0206")
 }
 
 test "unbound names, misspellings, and prelude references have distinct diagnostics" (sys: &System) {

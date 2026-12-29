@@ -1,0 +1,57 @@
+Gate G9a — Expressions, CFG, and MIR lowering
+Date 2026-12-29
+Base commit 343275d (branch gate/g9a-mir-lowering)
+Stage 0 commit b8fe652fa9153a7ceb4bcf3c7c3aa1e8c32137cd
+Stage 0 version mk 0.16.0 commit b8fe652fa915 (go1.27.5 linux/amd64, LLVM 21.1.8)
+Skill pin 0b8d178d1d7536c4f88ad70295c857d90c322120 (mk-lang + ut-mode-mk)
+
+Red phase (recorded before implementation against the G8.1 product binary)
+- All 10 frozen G9a rows in scripts/gate-mir.sh matched expected output on stage 0 (10/10) and failed on the G8.1 binary (0/10; unsupported/parse or unsupported/types).
+
+Summary of changes
+- src/diag/diag.mk: added sequence-preserving span sorting (DiagList.Sort via Slice.Sort).
+- src/lex/lex.mk: added full scalar operator and compound-assignment token table with maximal-munch scanning plus ++/-- tokens and Underscore statement termination.
+- src/parse/parse.mk: added stage 0 precedence-climbing Pratt expression parser (||=2, &&=3, non-chaining compare=4, add/bitwise=5, mul/shift/&=6), unary -/!/~, Expr.Group (rejecting Mk 0.16 record literals (), (x), (true), (a: 1) as unsupported), calls, typed/uninitialized locals, assignments, _ = expr, void call statements, if/else if/else, for/break/continue (loop-depth E0101), and nested blocks.
+- src/resolve/resolve.mk: added nested block child scopes, call callee resolution, assignment targets, Expr.Group traversal, and 3-way folded-name ambiguity counting (E0201 vs E0207).
+- src/check/check.mk: threaded expected: ?int through ExprType, implemented IsUntypedInt and stage 0 sameOperandsOrGPU binary literal typing, operator rules (E0308, mixed-width integer shifts, -0 on unsigned, literal span on E0303), call checking (E0304 + prefix arg E0301), dropped expression values (E0209), non-bool conditions (E0301), and definite-return checking (E0805 with unconditional break propagation).
+- src/mir/mir.mk: added typed CFG MIR (Local, Block, Stmt.Assign/ScopeEnd, Terminator.Goto/Branch/Call/Return/Unreachable), Validate enforcing invariants M1/M2/M4/M5/M11/M12, and deterministic Print.
+- src/lower/lower.mk: added typed AST -> validated MIR lowering with short-circuit &&/||, ScopeEnd on block/loop/break/continue/return exits, materialized _ = expr reads, and constant literal bool if folding.
+- src/borrow/borrow.mk: added MIR CFG reachability and forward fixpoint must_init/may_init dataflow emitting E0403 and E0404 in phase flow.
+- src/main.mk: wired load -> lex -> parse -> resolve -> check -> lower -> borrow with DiagList.Sort before reporting.
+- Added .mirfix/{control-flow,neg-unsigned,nonbool-cond,break-outside}.mk, scripts/gate-mir.sh, and flipped all 10 G9a rows to in in docs/ACCEPTANCE.md.
+
+Package and gate checks
+- $MK_STAGE0 fmt --check — exit 0
+- $MK_STAGE0 check — exit 0
+- $MK_STAGE0 test — exit 0, 28 passed, 0 failed
+- bash scripts/gate-smoke.sh — exit 0, gate=pass (both builds hash 096b50fe949e8d0bf350df9634ea396d0686e18fcea99230d365ca5f5b9b2a0e, go_files=none)
+- bash scripts/gate-parse.sh — exit 0, 9/9 PASS, gate=pass
+- bash scripts/gate-check.sh — exit 0, 9/9 PASS, gate=pass
+- bash scripts/gate-mir.sh — exit 0, 10/10 PASS (10/10 exact line:col..end_line:end_col span match vs stage 0), gate=pass
+
+Gate G9a rows (scripts/gate-mir.sh)
+- .mirfix/control-flow.mk | accept | stage0 accept (0) | product accept (0) | PASS
+- tests/conformance/codes/E0209.mk | E0209/types | stage0 E0209/types (1) | product E0209/types (1) | PASS
+- tests/conformance/codes/E0304.mk | E0304/types | stage0 E0304/types (1) | product E0304/types (1) | PASS
+- tests/conformance/codes/E0308.mk | E0308/types | stage0 E0308/types (1) | product E0308/types (1) | PASS
+- .mirfix/neg-unsigned.mk | E0303/types | stage0 E0303/types (1) | product E0303/types (1) | PASS
+- .mirfix/nonbool-cond.mk | E0301/types | stage0 E0301/types (1) | product E0301/types (1) | PASS
+- tests/conformance/codes/E0805.mk | E0805/types | stage0 E0805/types (1) | product E0805/types (1) | PASS
+- .mirfix/break-outside.mk | E0101/parse | stage0 E0101/parse (1) | product E0101/parse (1) | PASS
+- tests/conformance/codes/E0403.mk | E0403/flow | stage0 E0403/flow (1) | product E0403/flow (1) | PASS
+- tests/conformance/codes/E0404.mk | E0404/flow | stage0 E0404/flow (1) | product E0404/flow (1) | PASS
+
+Entry-point binary runs
+- mk (no args): exit 0, stdout "source-language=mk stage0=b8fe652fa915"
+- mk check .mirfix/control-flow.mk: exit 0, empty stdout/stderr
+- mk check --json .mirfix/control-flow.mk: exit 0, {"version":1,"phase":null,"diagnostics":[],"omitted":0}
+- mk check $CODES/E0403.mk: exit 1, stderr E0403 at 7:5
+- mk check --json $CODES/E0403.mk: exit 1, E0403/flow at 7:5..7:13
+- mk badcmd: exit 2, stderr "usage: mk check [--json] FILE"
+- mk check /nonexistent.mk: exit 2, stderr "<path>: NotFound"
+
+Independent ut-mode-mk review
+- Round 1 (session-7c556ac8-5452-5a29-879c-f5adc1fd865a, T-e3dade1989b0): REVIEW FAIL (4 blocking findings from 245 differential probes: [B1] _ = y uninit discard missing E0403, [B2] binary untyped int literal typing on u8/i32/i64, [B3] dropped grouping parens breaking -(1)/-(min_i64) and accepting 1-field record literals, [B4] definite-return can_break gated behind exits_normally). All 4 blocking findings plus non-blocking N1/N3/N4 repaired in T-6753d75889ca.
+- Round 2 (session-d2512126-24cf-505d-b9d5-a7f70e1646c9, T-436bdb256850): REVIEW PASS (357 differential probes vs stage 0: 326 exact code+phase+span, 24 clean unsupported for out-of-slice constructs, 0 false accepts, 0 false rejects; bad-patterns and comment checks PASS; candidate diff SHA-256 ea89f3d083466e5f31e02fd2f6f3955a4b94e2e1730e71b94cd5eec8901554dd verified unchanged).
+- Deferred to G9c comptime (documented non-blocking): compile-time arithmetic overflow/div-by-zero folding and non-literal constant bool folding (e.g. if !false).
+- Acceptance decision: ACCEPT.

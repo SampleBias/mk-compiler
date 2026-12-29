@@ -24,6 +24,44 @@ export enum Kind {
     Eq
     Semi
     Arrow
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    PlusWrap
+    MinusWrap
+    StarWrap
+    Amp
+    Pipe
+    Caret
+    Tilde
+    Shl
+    Shr
+    Bang
+    AmpAmp
+    PipePipe
+    EqEq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    PlusWrapEq
+    MinusWrapEq
+    StarWrapEq
+    AmpEq
+    PipeEq
+    CaretEq
+    ShlEq
+    ShrEq
+    PlusPlus
+    MinusMinus
     KwAsm
     KwBecome
     KwBreak
@@ -118,6 +156,44 @@ export Kind.Label(self): str {
         .Eq { "=" }
         .Semi { ";" }
         .Arrow { "->" }
+        .Plus { "+" }
+        .Minus { "-" }
+        .Star { "*" }
+        .Slash { "/" }
+        .Percent { "%" }
+        .PlusWrap { "+%" }
+        .MinusWrap { "-%" }
+        .StarWrap { "*%" }
+        .Amp { "&" }
+        .Pipe { "|" }
+        .Caret { "^" }
+        .Tilde { "~" }
+        .Shl { "<<" }
+        .Shr { ">>" }
+        .Bang { "!" }
+        .AmpAmp { "&&" }
+        .PipePipe { "||" }
+        .EqEq { "==" }
+        .NotEq { "!=" }
+        .Lt { "<" }
+        .LtEq { "<=" }
+        .Gt { ">" }
+        .GtEq { ">=" }
+        .PlusEq { "+=" }
+        .MinusEq { "-=" }
+        .StarEq { "*=" }
+        .SlashEq { "/=" }
+        .PercentEq { "%=" }
+        .PlusWrapEq { "+%=" }
+        .MinusWrapEq { "-%=" }
+        .StarWrapEq { "*%=" }
+        .AmpEq { "&=" }
+        .PipeEq { "|=" }
+        .CaretEq { "^=" }
+        .ShlEq { "<<=" }
+        .ShrEq { ">>=" }
+        .PlusPlus { "++" }
+        .MinusMinus { "--" }
         .KwAsm { "asm" }
         .KwBecome { "become" }
         .KwBreak { "break" }
@@ -254,6 +330,7 @@ Emit(out: mut List[Token], last: mut ?Kind, kind: Kind, span: load.Span): OutOfM
 EndsStatement(last: Kind): bool {
     return match last {
         .Ident { true }
+        .Underscore { true }
         .RParen { true }
         .RBracket { true }
         .RBrace { true }
@@ -277,28 +354,124 @@ Close(stack: mut List[u8], want: u8) {
     }
 }
 
+ByteAt(text: str, i: int): u8 {
+    if i < text.Len() { return text.Byte(i) }
+    return 0
+}
+
 Punct(text: str, i: int): (kind: Kind, width: int) {
-    b := text.Byte(i)
-    if b == b':' && i + 1 < text.Len() && text.Byte(i + 1) == b'=' {
-        return (kind: .ColonEq, width: 2)
+    b0 := text.Byte(i)
+    b1 := ByteAt(text, i + 1)
+    b2 := ByteAt(text, i + 2)
+    return match b0 {
+        b'(' { (kind: .LParen, width: 1) }
+        b')' { (kind: .RParen, width: 1) }
+        b'[' { (kind: .LBracket, width: 1) }
+        b']' { (kind: .RBracket, width: 1) }
+        b'{' { (kind: .LBrace, width: 1) }
+        b'}' { (kind: .RBrace, width: 1) }
+        b',' { (kind: .Comma, width: 1) }
+        b';' { (kind: .Semi, width: 1) }
+        b'~' { (kind: .Tilde, width: 1) }
+        b':' {
+            if b1 == b'=' { (kind: .ColonEq, width: 2) } else { (kind: .Colon, width: 1) }
+        }
+        b'=' {
+            if b1 == b'=' { (kind: .EqEq, width: 2) } else { (kind: .Eq, width: 1) }
+        }
+        b'!' {
+            if b1 == b'=' { (kind: .NotEq, width: 2) } else { (kind: .Bang, width: 1) }
+        }
+        b'+' {
+            if b1 == b'+' {
+                (kind: .PlusPlus, width: 2)
+            } else if b1 == b'%' && b2 == b'=' {
+                (kind: .PlusWrapEq, width: 3)
+            } else if b1 == b'%' {
+                (kind: .PlusWrap, width: 2)
+            } else if b1 == b'=' {
+                (kind: .PlusEq, width: 2)
+            } else {
+                (kind: .Plus, width: 1)
+            }
+        }
+        b'-' {
+            if b1 == b'>' {
+                (kind: .Arrow, width: 2)
+            } else if b1 == b'-' {
+                (kind: .MinusMinus, width: 2)
+            } else if b1 == b'%' && b2 == b'=' {
+                (kind: .MinusWrapEq, width: 3)
+            } else if b1 == b'%' {
+                (kind: .MinusWrap, width: 2)
+            } else if b1 == b'=' {
+                (kind: .MinusEq, width: 2)
+            } else {
+                (kind: .Minus, width: 1)
+            }
+        }
+        b'*' {
+            if b1 == b'%' && b2 == b'=' {
+                (kind: .StarWrapEq, width: 3)
+            } else if b1 == b'%' {
+                (kind: .StarWrap, width: 2)
+            } else if b1 == b'=' {
+                (kind: .StarEq, width: 2)
+            } else {
+                (kind: .Star, width: 1)
+            }
+        }
+        b'/' {
+            if b1 == b'=' { (kind: .SlashEq, width: 2) } else { (kind: .Slash, width: 1) }
+        }
+        b'%' {
+            if b1 == b'=' { (kind: .PercentEq, width: 2) } else { (kind: .Percent, width: 1) }
+        }
+        b'&' {
+            if b1 == b'&' {
+                (kind: .AmpAmp, width: 2)
+            } else if b1 == b'=' {
+                (kind: .AmpEq, width: 2)
+            } else {
+                (kind: .Amp, width: 1)
+            }
+        }
+        b'|' {
+            if b1 == b'|' {
+                (kind: .PipePipe, width: 2)
+            } else if b1 == b'=' {
+                (kind: .PipeEq, width: 2)
+            } else {
+                (kind: .Pipe, width: 1)
+            }
+        }
+        b'^' {
+            if b1 == b'=' { (kind: .CaretEq, width: 2) } else { (kind: .Caret, width: 1) }
+        }
+        b'<' {
+            if b1 == b'<' && b2 == b'=' {
+                (kind: .ShlEq, width: 3)
+            } else if b1 == b'<' {
+                (kind: .Shl, width: 2)
+            } else if b1 == b'=' {
+                (kind: .LtEq, width: 2)
+            } else {
+                (kind: .Lt, width: 1)
+            }
+        }
+        b'>' {
+            if b1 == b'>' && b2 == b'=' {
+                (kind: .ShrEq, width: 3)
+            } else if b1 == b'>' {
+                (kind: .Shr, width: 2)
+            } else if b1 == b'=' {
+                (kind: .GtEq, width: 2)
+            } else {
+                (kind: .Gt, width: 1)
+            }
+        }
+        _ { (kind: .Bad, width: 1) }
     }
-    if b == b'-' && i + 1 < text.Len() && text.Byte(i + 1) == b'>' {
-        return (kind: .Arrow, width: 2)
-    }
-    kind := match b {
-        b'(' { Kind.LParen }
-        b')' { Kind.RParen }
-        b'[' { Kind.LBracket }
-        b']' { Kind.RBracket }
-        b'{' { Kind.LBrace }
-        b'}' { Kind.RBrace }
-        b',' { Kind.Comma }
-        b':' { Kind.Colon }
-        b'=' { Kind.Eq }
-        b';' { Kind.Semi }
-        _ { Kind.Bad }
-    }
-    return (kind, width: 1)
 }
 
 // Stage 0 scans uppercase 0X/0O/0B prefixes as one Int token so the parser
@@ -485,8 +658,22 @@ test "slice punctuation and one bad byte" (sys: &System) {
     pair := try Scan(&a, "@@")
     At("@@", pair[0], .Bad, "@")
     At("@@", pair[1], .Bad, "@")
-    slash := try Scan(&a, "/")
-    At("/", slash[0], .Bad, "/")
+    dollar := try Scan(&a, "$")
+    At("$", dollar[0], .Bad, "$")
+}
+
+test "operator table tokens scan with maximal munch" (sys: &System) {
+    ops := [
+        "+", "-", "*", "/", "%", "+%", "-%", "*%", "&", "|", "^", "~", "<<", ">>", "!", "&&", "||",
+        "==", "!=", "<", "<=", ">", ">=", "+=", "-=", "*=", "/=", "%=", "+%=", "-%=", "*%=", "&=",
+        "|=", "^=", "<<=", ">>=",
+    ]
+    for op in ops {
+        toks := try Scan(sys.arena, op)
+        Assert(toks.Len() == 3)
+        Assert(toks[0].kind.Label() == op)
+        Assert(Text(op, toks[0]) == op)
+    }
 }
 
 test "parse punctuation and a complete unknown UTF-8 scalar" (sys: &System) {

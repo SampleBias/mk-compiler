@@ -42,3 +42,18 @@ G8 covers straight-line functions with named parameters and locals, `bool`, `int
 | check.boolean-mismatch (E0301) | types | `$MK_STAGE0 check --json .checkfix/boolean-mismatch.mk` | `$MK_PRODUCT check --json .checkfix/boolean-mismatch.mk` | in |
 | check.missing-value (E0301) | types | `$MK_STAGE0 check --json .checkfix/missing-value.mk` | `$MK_PRODUCT check --json .checkfix/missing-value.mk` | in |
 | check.literal-range (E0303) | types | `$MK_STAGE0 check --json $CODES/E0303_literal.mk` | `$MK_PRODUCT check --json $CODES/E0303_literal.mk` | in |
+
+G9a covers scalar expressions (grouping, unary `-`/`!`/`~`, binary arithmetic/wrapping/bitwise/shift/comparison/short-circuit `&&`/`||`, and direct same-file calls), typed and uninitialized local declarations (`x: T`, `x: T = e`, `var x: T`), assignments (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `+%=`, `-%=`, `*%=`), `_ = expr`, `void` call statements, `if`/`else if`/`else`, `for`/`for cond`/`break`/`continue`, nested `{ ... }` block scopes, definite-return checking (`E0805`), typed CFG MIR lowering with validation (`src.mir`, `src.lower`), and MIR dataflow checks (`src.borrow`: `E0403` definite initialization and `E0404` immutability). Run `scripts/gate-mir.sh` to compare the rows.
+
+| row | stage | stage0 command | product command | status |
+|---|---|---|---|---|
+| mir.control-flow | mir | `$MK_STAGE0 check --json .mirfix/control-flow.mk` | `$MK_PRODUCT check --json .mirfix/control-flow.mk` | in |
+| check.dropped-value (E0209) | types | `$MK_STAGE0 check --json $CODES/E0209.mk` | `$MK_PRODUCT check --json $CODES/E0209.mk` | in |
+| check.arg-count (E0304) | types | `$MK_STAGE0 check --json $CODES/E0304.mk` | `$MK_PRODUCT check --json $CODES/E0304.mk` | in |
+| check.bad-operator (E0308) | types | `$MK_STAGE0 check --json $CODES/E0308.mk` | `$MK_PRODUCT check --json $CODES/E0308.mk` | in |
+| check.neg-unsigned (E0303) | types | `$MK_STAGE0 check --json .mirfix/neg-unsigned.mk` | `$MK_PRODUCT check --json .mirfix/neg-unsigned.mk` | in |
+| check.nonbool-cond (E0301) | types | `$MK_STAGE0 check --json .mirfix/nonbool-cond.mk` | `$MK_PRODUCT check --json .mirfix/nonbool-cond.mk` | in |
+| check.missing-return (E0805) | types | `$MK_STAGE0 check --json $CODES/E0805.mk` | `$MK_PRODUCT check --json $CODES/E0805.mk` | in |
+| parse.break-outside (E0101) | parse | `$MK_STAGE0 check --json .mirfix/break-outside.mk` | `$MK_PRODUCT check --json .mirfix/break-outside.mk` | in |
+| mir.uninit-read (E0403) | borrow | `$MK_STAGE0 check --json $CODES/E0403.mk` | `$MK_PRODUCT check --json $CODES/E0403.mk` | in |
+| mir.assign-immutable (E0404) | borrow | `$MK_STAGE0 check --json $CODES/E0404.mk` | `$MK_PRODUCT check --json $CODES/E0404.mk` | in |

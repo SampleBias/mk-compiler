@@ -1,6 +1,6 @@
 # Mk compiler gate roadmap
 
-**Approved.** G0 through G8.1 passed on 2026-12-28. G9 is next.
+**Approved.** G0 through G9a passed on 2026-12-29. G9b is next.
 
 Amended the same day: the product is a compiler written in Mk. The earlier draft, which set the product language to Go, is replaced by section 4.
 
@@ -259,7 +259,8 @@ Status values: `pending`, `active`, `passed`, `blocked`, `closed`.
 | G7 Parse | passed | `evidence/G7-parse.txt`, ledger rows for the parse slice |
 | G8 Names and types | passed | `src/resolve`, `src/check`, `evidence/G8-check.txt`, ledger rows for the names and types slice |
 | G8.1 Cleanup and pre-G9 IR refactor | passed | `src/diag`, enum `lex.Kind` + `load.Span`/`SourceFile`, arena-indexed `Ast`/`Resolution`/`TypeTable`/`TypedFile`, `resolve -> check` order, `evidence/G8.1-ir-refactor.txt` |
-| G9 MIR, borrow, comptime | pending | Same E04xx–E06xx and the comptime codes on that slice |
+| G9a Expressions, CFG, and MIR lowering | passed | `src/mir` (`Validate`, `Print`), `src/lower`, `src/borrow` (`E0403`/`E0404`), `scripts/gate-mir.sh`, `evidence/G9a-mir.txt` |
+| G9 MIR, borrow, comptime | pending | Same E04xx–E06xx and the comptime codes on that slice (G9a MIR, G9b borrow/loans, G9c comptime/gen) |
 | G10 Codegen | pending | One `Main` returning `int`, same exit code as stage 0 |
 | G11 Runtime surface | pending | Hello world, same stdout as stage 0, `std` compiled by the product |
 | G12 Stage 0 quick gate | pending | `evidence/G12-gate-report.json` |
@@ -436,6 +437,21 @@ Work: prepare the frontend data structures for MIR lowering, borrow checking, an
 Exit: `evidence/G8.1-ir-refactor.txt` records `mk fmt --check`, `mk check`, `mk test`, `scripts/gate-smoke.sh`, `scripts/gate-parse.sh`, `scripts/gate-check.sh`, entry-point runs, and independent `ut-mode-mk` review pass.
 
 Record: `evidence/G8.1-ir-refactor.txt` on 2026-12-28. All 22 package tests, `mk fmt --check`, `mk check`, `scripts/gate-smoke.sh`, 9/9 `scripts/gate-parse.sh`, 9/9 `scripts/gate-check.sh`, entry-point runs, and round-2 independent `ut-mode-mk` review (`REVIEW PASS`, 0 open findings, diff verified unchanged) passed.
+
+### G9a — Expressions, CFG, and MIR lowering
+
+Entry: G8.1 rows are `in`.
+
+Work: expand the frontend to scalar expressions and structured control flow, lower typed bodies to validated CFG MIR, and run MIR CFG dataflow for `E0403` (definite initialization) and `E0404` (immutability).
+
+1. Freeze the 10-row G9a ledger in `docs/ACCEPTANCE.md` and `scripts/gate-mir.sh`, and record Red on the G8.1 binary against stage 0.
+2. Expand `src/lex` with the scalar operator table (`+`, `-`, `*`, `/`, `%`, `+%`, `-%`, `*%`, `&`, `|`, `^`, `~`, `<<`, `>>`, `!`, `&&`, `||`, `==`, `!=`, `<`, `<=`, `>`, `>=`, compound assignments, and `++`/`--` `E0101` tokens) and add stable span sorting (`DiagList.Sort`) in `src/diag`.
+3. Expand `src/parse`, `src/resolve`, and `src/check` with stage 0 precedence climbing, `Expr.Group` (rejecting out-of-slice record literals `()`, `(x)`, `(a: 1)`), direct calls (`E0304`), typed/uninitialized locals, assignments, `_ = expr`, `void` call statements (`E0209`), `if`/`else if`/`else`, `for`/`break`/`continue`, nested block scopes, 3-way folded-name ambiguity, stage 0 `sameOperandsOrGPU` untyped literal typing, operator typing (`E0308`/`E0303`/`E0301`), and definite-return checking (`E0805`).
+4. Add `src/mir` (typed CFG `Body`/`Block`/`Stmt`/`Terminator`, `ScopeEnd`, `Validate` for M1/M2/M4/M5/M11/M12, deterministic `Print`), `src/lower` (short-circuit `&&`/`||`, loop/block `ScopeEnd`, constant literal `if` folding, materialized `_ = expr` reads), and `src/borrow` (reachable CFG forward fixpoint `must_init`/`may_init` emitting `E0403`/`E0404` in phase `flow`), wired into `src/main.mk`.
+
+Exit: `evidence/G9a-mir.txt` records Red, Green (`mk fmt --check`, `mk check`, `mk test`, `scripts/gate-smoke.sh`, `scripts/gate-parse.sh`, `scripts/gate-check.sh`, `scripts/gate-mir.sh`), entry-point runs, and independent `ut-mode-mk` review pass.
+
+Record: `evidence/G9a-mir.txt` on 2026-12-29. All 28 package tests, `mk fmt --check`, `mk check`, `scripts/gate-smoke.sh`, 9/9 `scripts/gate-parse.sh`, 9/9 `scripts/gate-check.sh`, 10/10 `scripts/gate-mir.sh` (exact span match vs stage 0), entry-point runs, and round-2 independent `ut-mode-mk` review (`REVIEW PASS` across 357 differential probes, 0 open blocking findings, candidate diff SHA-256 verified unchanged) passed.
 
 ### G9 — MIR, borrow, comptime
 
