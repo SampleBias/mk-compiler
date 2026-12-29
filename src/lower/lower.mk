@@ -569,6 +569,18 @@ Builder.LowerStmt(
     }
 }
 
+WildcardMayHoldLinear(typed: &check.TypedFile, eid: int, start: int, end: int): bool {
+    info := &typed.types.enums[eid]
+    for vi in 0..info.variants_len {
+        if typed.arm_variant[start..end].Has(&vi) { continue }
+        v := &typed.types.variants[info.variants_start + vi]
+        for fi in v.fields_start..v.fields_start + v.fields_len {
+            if typed.types.KindOf(typed.types.field_infos[fi].ty) == .Linear { return true }
+        }
+    }
+    return false
+}
+
 Builder.LowerMatch(
     mut self,
     a: &Arena,
@@ -582,25 +594,39 @@ Builder.LowerMatch(
     span: load.Span,
 ): OutOfMemory!void {
     try self.PushScope(a)
-    var scrut_place := try self.LowerPlaceOrTemp(a, body, ast, res, typed, scrutinee)
+    root := UnwrapGroup(ast, scrutinee)
+    var scrut_ty := typed.expr_types[scrutinee]
+    var borrowed := false
+    var all_mut := true
+    var scrut_place: mir.Place
+    if ast.exprs[root] is .Borrow(mutable, operand, op_tok: _, span: _) {
+        borrowed = true
+        all_mut = mutable
+        scrut_ty = typed.expr_types[operand]
+        scrut_place = try self.LowerPlaceOrTemp(a, body, ast, res, typed, operand)
+    } else if typed.types.Get(scrut_ty) is .Ref(mutable: _, elem: _) {
+        scrut_place = try self.LowerPlaceOrTemp(a, body, ast, res, typed, scrutinee)
+    } else {
+        // Every arm sees the same owned temporary, even if it ignores the payload.
+        scrut_place = try self.LowerTemp(a, body, ast, res, typed, scrutinee)
+    }
     scrut_scope := self.scopes.Len() - 1
     for tmp in &self.stmt_temps {
         try self.scopes[scrut_scope].Push(*tmp)
     }
     self.stmt_temps.Truncate(0)
-    var scrut_ty := typed.expr_types[scrutinee]
     var deref_projs := List[mir.Proj].New(a)
-    var all_mut := true
     for {
         if typed.types.Get(scrut_ty) is .Ref(mutable, elem) {
             try deref_projs.Push(.Deref)
-            if !mutable { all_mut = false }
+            if !borrowed && !mutable { all_mut = false }
             scrut_ty = elem
         } else {
             break
         }
     }
     if deref_projs.Len() > 0 {
+        borrowed = true
         scrut_place = try self.ExtendPlace(a, body, scrut_place, deref_projs[..])
     }
     var eid := -1
@@ -624,7 +650,7 @@ Builder.LowerMatch(
     if otherwise_bb < 0 {
         otherwise_bb = try self.NewBlock(a, body, span)
     }
-    if eid >= 0 {
+    if eid >= 0 && targets.Len() > 0 {
         discr_tmp := try self.NewLocal(body, check.TyInt, .Temp, true, -1, span)
         try self.EmitStmt(
             body,
@@ -672,7 +698,7 @@ Builder.LowerMatch(
                     raw_ty := typed.types.field_infos[vinfo.fields_start + fidx].ty
                     sym := res.pat_field_syms[pfi]
                     if sym < 0 {
-                        if deref_projs.Len() == 0 && typed.types.KindOf(raw_ty) == .Linear {
+                        if !borrowed && typed.types.KindOf(raw_ty) == .Linear {
                             try self.EmitStmt(
                                 body,
                                 .DiscardLinear(span: ast.pat_fields[pfi].span),
@@ -692,7 +718,7 @@ Builder.LowerMatch(
                     try self.scopes[top].Push(lid)
                     extra := [mir.Proj.Downcast(variant: vi), mir.Proj.Field(index: fidx)]
                     fplace := try self.ExtendPlace(a, body, scrut_place, extra[..])
-                    if deref_projs.Len() > 0 {
+                    if borrowed {
                         try self.EmitStmt(
                             body,
                             .Assign(
@@ -710,9 +736,12 @@ Builder.LowerMatch(
                     }
                 }
             }
-            if deref_projs.Len() == 0 && typed.types.KindOf(scrut_ty) != .Plain {
-                try self.EmitStmt(body, .Consume(place: scrut_place, span: arm.span))
-            }
+        }
+        kind := typed.types.KindOf(scrut_ty)
+        if eid >= 0 && !borrowed && kind != .Plain &&
+            (typed.arm_variant[ai] >= 0 || kind == .Unique ||
+                !WildcardMayHoldLinear(typed, eid, arms_start, ai)) {
+            try self.EmitStmt(body, .Consume(place: scrut_place, span: arm.span))
         }
         try self.LowerStmts(a, body, ast, res, typed, arm.body_start, arm.body_len)
         try self.PopScope(body, arm.span)
@@ -792,6 +821,18 @@ Builder.LowerPlaceOrTemp(
     if IsPlaceExpr(ast, res, expr_id) {
         return try self.LowerPlace(a, body, ast, res, typed, expr_id)
     }
+    return try self.LowerTemp(a, body, ast, res, typed, expr_id)
+}
+
+Builder.LowerTemp(
+    mut self,
+    a: &Arena,
+    body: mut mir.Body,
+    ast: &parse.Ast,
+    res: &resolve.Resolution,
+    typed: &check.TypedFile,
+    expr_id: int,
+): OutOfMemory!mir.Place {
     op := try self.LowerExpr(a, body, ast, res, typed, expr_id)
     span := ast.ExprSpan(expr_id)
     tmp := try self.NewLocal(body, typed.expr_types[expr_id], .Temp, true, -1, span)
@@ -819,7 +860,11 @@ IsCallBorrowArg(
 ): bool {
     if IsBorrowArg(ast, expr_id) { return true }
     return param.into_len == 0 && typed.types.Get(param_ty) is .Ref(mutable: true, elem: _) &&
-        IsPlaceExpr(ast, res, expr_id)
+        ast.exprs[UnwrapGroup(ast, expr_id)] is .Name(tok: _, span: _) && IsPlaceExpr(
+            ast,
+            res,
+            expr_id,
+        )
 }
 
 Builder.LowerCallArgs(

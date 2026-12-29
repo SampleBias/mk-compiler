@@ -18,8 +18,16 @@ struct Loan {
 
 struct FuncSummary {
     inferred: bool
+    // The first half names parameters, the second names values read through them.
     from_mask: List[bool]
-    into_mask: List[List[bool]]
+    result_fields: List[List[bool]]
+    stores: List[Store]
+}
+
+struct Store {
+    source: int
+    target: int
+    field: int
 }
 
 struct PlaceProps {
@@ -43,9 +51,9 @@ struct BodyContext {
     site_block: List[int]
     site_stmt: List[int]
     reachable: List[bool]
+    postorder: List[int]
     preds: List[List[int]]
     loop_blocks: List[List[bool]]
-    live_in: List[List[bool]]
     live_out: List[List[bool]]
 }
 
@@ -69,13 +77,9 @@ export File(
         sig := &typed.func_sigs[fi]
         pcount := body.param_count
         var fmask := List[bool].New(a)
-        try fmask.Resize(pcount, false)
-        var imask := List[List[bool]].New(a)
-        for _ in 0..pcount {
-            var row := List[bool].New(a)
-            try row.Resize(pcount, false)
-            try imask.Push(row)
-        }
+        try fmask.Resize(2 * pcount, false)
+        var stores := List[Store].New(a)
+        var result_fields := List[List[bool]].New(a)
         inferred := !sig.exported && !sig.has_explicit_clauses
         if !inferred {
             for k in sig.from_start..sig.from_start + sig.from_len {
@@ -89,20 +93,30 @@ export File(
                 edge := typed.into_edges[k]
                 if edge.src_param >= 0 && edge.src_param < pcount &&
                     edge.dst_param >= 0 && edge.dst_param < pcount {
-                    imask[edge.src_param][edge.dst_param] = true
+                    try stores.Push(Store(
+                        source: edge.src_param,
+                        target: edge.dst_param,
+                        field: -1,
+                    ))
                 }
             }
         }
-        try summaries.Push(FuncSummary(inferred, from_mask: fmask, into_mask: imask))
+        if inferred, typed.types.Get(body.locals[0].ty) is .Struct(decl_id),
+            typed.types.structs[decl_id].carrier {
+            for _ in 0..typed.types.structs[decl_id].fields_len {
+                var row := List[bool].New(a)
+                try row.Resize(2 * pcount, false)
+                try result_fields.Push(row)
+            }
+        }
+        try summaries.Push(FuncSummary(inferred, from_mask: fmask, result_fields, stores))
     }
 
-    // Build per-body static MIR contexts once so module flow fixpoint stays cheap.
     var contexts := List[BodyContext].New(a)
     for fi in 0..n_funcs {
         try contexts.Push(try BuildContext(a, &prog.bodies[fi], &typed.types))
     }
 
-    // Infer private function flows to a module-wide fixpoint before emitting diagnostics.
     var changed := true
     for changed {
         changed = false
@@ -213,48 +227,51 @@ BuildContext(a: &Arena, body: &mir.Body, types: &check.TypeTable): OutOfMemory!B
         n_field_slots += flen
     }
 
-    // Reachability from entry bb0 so unreachable blocks cannot trigger flow diagnostics.
     var reachable := List[bool].New(a)
     try reachable.Resize(n_blocks, false)
-    if n_blocks > 0 {
-        var queue := List[int].New(a)
-        reachable[0] = true
-        try queue.Push(0)
-        var head := 0
-        for head < queue.Len() {
-            bi := queue[head]
-            head += 1
-            try PushSuccs(body, bi, mut reachable, mut queue)
-        }
-    }
-
     var preds := List[List[int]].New(a)
     for _ in 0..n_blocks {
         try preds.Push(List[int].New(a))
     }
-    for bi in 0..n_blocks {
-        if !reachable[bi] { continue }
+    var postorder := List[int].New(a)
+    var stack := List[int].New(a)
+    if n_blocks > 0 { try stack.Push(0) }
+    for stack.Len() > 0 {
+        bi := stack[stack.Len() - 1]
+        stack.Truncate(stack.Len() - 1)
+        if bi < 0 {
+            try postorder.Push(-1 - bi)
+            continue
+        }
+        if reachable[bi] { continue }
+        reachable[bi] = true
+        // The negative marker finishes this block after its successors.
+        try stack.Push(-1 - bi)
+        start := stack.Len()
         match body.blocks[bi].term {
-            .Goto(target, span: _) { try preds[target].Push(bi) }
+            .Goto(target, span: _) { try stack.Push(target) }
             .Branch(cond: _, then_block, else_block, span: _) {
-                try preds[then_block].Push(bi)
-                try preds[else_block].Push(bi)
+                try stack.Push(then_block)
+                try stack.Push(else_block)
             }
             .SwitchInt(discr: _, targets_start, targets_len, otherwise, span: _) {
-                for ti in targets_start..targets_start + targets_len {
-                    try preds[body.switch_targets[ti].block].Push(bi)
+                try stack.Push(otherwise)
+                var ti := targets_start + targets_len
+                for ti > targets_start {
+                    ti -= 1
+                    try stack.Push(body.switch_targets[ti].block)
                 }
-                try preds[otherwise].Push(bi)
             }
             .Call(callee_sym: _, args_start: _, args_len: _, dest: _, next_block, span: _) {
-                try preds[next_block].Push(bi)
+                try stack.Push(next_block)
             }
             _ {}
         }
+        for successor in stack[start..] {
+            try preds[successor].Push(bi)
+        }
     }
 
-    // Natural loop membership for each loop (blocks reachable from header without exit
-    // that can also return to header without leaving through exit).
     var loop_blocks := List[List[bool]].New(a)
     for li in 0..body.loops.Len() {
         lp := body.loops[li]
@@ -271,30 +288,7 @@ BuildContext(a: &Arena, body: &mir.Body, types: &check.TypeTable): OutOfMemory!B
                 try PushSuccsExcluding(body, cur, lp.exit, mut fwd, mut q)
             }
         }
-        var bwd := List[bool].New(a)
-        try bwd.Resize(n_blocks, false)
-        var bq := List[int].New(a)
-        if lp.header >= 0 && lp.header < n_blocks && fwd[lp.header] {
-            bwd[lp.header] = true
-            for p in &preds[lp.header] {
-                if fwd[*p] && !bwd[*p] {
-                    bwd[*p] = true
-                    try bq.Push(*p)
-                }
-            }
-            var h := 0
-            for h < bq.Len() {
-                cur := bq[h]
-                h += 1
-                for p in &preds[cur] {
-                    if fwd[*p] && !bwd[*p] {
-                        bwd[*p] = true
-                        try bq.Push(*p)
-                    }
-                }
-            }
-        }
-        try loop_blocks.Push(bwd)
+        try loop_blocks.Push(fwd)
     }
 
     var loans := List[Loan].New(a)
@@ -309,6 +303,12 @@ BuildContext(a: &Arena, body: &mir.Body, types: &check.TypeTable): OutOfMemory!B
             behind_deref: false,
             span: loc.span,
         ))
+    }
+
+    for k in 0..body.param_count {
+        var inner := loans[k]
+        inner.behind_deref = true
+        try loans.Push(inner)
     }
 
     var stmt_loan := List[List[int]].New(a)
@@ -364,51 +364,7 @@ BuildContext(a: &Arena, body: &mir.Body, types: &check.TypeTable): OutOfMemory!B
         }
     }
 
-    var live_in := List[List[bool]].New(a)
-    var live_out := List[List[bool]].New(a)
-    for _ in 0..n_blocks {
-        var li := List[bool].New(a)
-        var lo := List[bool].New(a)
-        try {
-            li.Resize(n_locals, false)
-            lo.Resize(n_locals, false)
-            live_in.Push(li)
-            live_out.Push(lo)
-        }
-    }
-
-    var changed := true
-    for changed {
-        changed = false
-        var bi := n_blocks
-        for bi > 0 {
-            bi -= 1
-            if !reachable[bi] { continue }
-            var cur := List[bool].New(a)
-            try cur.Resize(n_locals, false)
-            ComputeTermOutLive(body, &live_in, bi, mut cur)
-            for li in 0..n_locals {
-                if live_out[bi][li] != cur[li] {
-                    live_out[bi][li] = cur[li]
-                    changed = true
-                }
-            }
-            ApplyTermLive(body, body.blocks[bi].term, mut cur)
-            var si := body.blocks[bi].stmts.Len()
-            for si > 0 {
-                si -= 1
-                ApplyStmtLive(body, body.blocks[bi].stmts[si], mut cur)
-            }
-            for li in 0..n_locals {
-                if live_in[bi][li] != cur[li] {
-                    live_in[bi][li] = cur[li]
-                    changed = true
-                }
-            }
-        }
-    }
-
-    return BodyContext(
+    var ctx := BodyContext(
         n_blocks,
         n_locals,
         n_loans: loans.Len(),
@@ -423,20 +379,67 @@ BuildContext(a: &Arena, body: &mir.Body, types: &check.TypeTable): OutOfMemory!B
         site_block,
         site_stmt,
         reachable,
+        postorder,
         preds,
         loop_blocks,
-        live_in,
-        live_out,
+        live_out: List[List[bool]].New(a),
     )
+    ctx.live_out = try ComputeLiveness(a, body, &ctx)
+    return ctx
 }
 
-PushSuccs(
+ComputeLiveness(
+    a: &Arena,
     body: &mir.Body,
-    bi: int,
-    reachable: mut List[bool],
-    queue: mut List[int],
-): OutOfMemory!void {
-    try PushSuccsExcluding(body, bi, -1, reachable, queue)
+    ctx: &BodyContext,
+): OutOfMemory!List[List[bool]] from a {
+    n_blocks := ctx.n_blocks
+    width := ctx.n_locals + ctx.n_field_slots
+    var live_in := List[List[bool]].New(a)
+    var live_out := List[List[bool]].New(a)
+    for _ in 0..n_blocks {
+        var li := List[bool].New(a)
+        var lo := List[bool].New(a)
+        try {
+            li.Resize(width, false)
+            lo.Resize(width, false)
+            live_in.Push(li)
+            live_out.Push(lo)
+        }
+    }
+
+    var changed := true
+    for changed {
+        changed = false
+        var bi := n_blocks
+        for bi > 0 {
+            bi -= 1
+            if !ctx.reachable[bi] { continue }
+            var cur := List[bool].New(a)
+            try cur.Resize(width, false)
+            ComputeTermOutLive(body, ctx, &live_in, bi, mut cur)
+            for li in 0..width {
+                if live_out[bi][li] != cur[li] {
+                    live_out[bi][li] = cur[li]
+                    changed = true
+                }
+            }
+            ApplyTermLive(body, ctx, body.blocks[bi].term, mut cur)
+            var si := body.blocks[bi].stmts.Len()
+            for si > 0 {
+                si -= 1
+                ApplyStmtLive(body, ctx, body.blocks[bi].stmts[si], mut cur)
+            }
+            for li in 0..width {
+                if live_in[bi][li] != cur[li] {
+                    live_in[bi][li] = cur[li]
+                    changed = true
+                }
+            }
+        }
+    }
+
+    return live_out
 }
 
 PushSuccsExcluding(
@@ -533,6 +536,7 @@ CopyVec(dst: mut List[bool], src: &List[bool]) {
 
 ComputeTermOutLive(
     body: &mir.Body,
+    ctx: &BodyContext,
     live_in: &List[List[bool]],
     bi: int,
     out: mut List[bool],
@@ -553,76 +557,112 @@ ComputeTermOutLive(
             UnionVec(out, &(*live_in)[next_block])
         }
         .Return(span: _) {
-            out[0] = true
+            SetLocalLive(ctx, 0, true, out)
             for k in 0..body.param_count {
-                out[1 + k] = true
+                SetLocalLive(ctx, 1 + k, true, out)
             }
         }
         .Unreachable(span: _) {}
     }
 }
 
-MarkOperandLive(op: mir.Operand, live: mut List[bool]) {
+// Field bits follow the local bits. A whole-value use keeps every field loan live.
+SetLocalLive(ctx: &BodyContext, local: int, value: bool, live: mut List[bool]) {
+    live[local] = value
+    start := ctx.n_locals + ctx.field_slot_start[local]
+    for f in 0..ctx.field_slot_len[local] {
+        live[start + f] = value
+    }
+}
+
+FieldSlot(body: &mir.Body, ctx: &BodyContext, place: mir.Place): ?int {
+    if place.proj_len > 0, body.PlaceProjs(place)[0] is .Field(index),
+        index < ctx.field_slot_len[place.local] {
+        return some(ctx.field_slot_start[place.local] + index)
+    }
+    return none
+}
+
+MarkPlaceLive(body: &mir.Body, ctx: &BodyContext, place: mir.Place, live: mut List[bool]) {
+    if slot := FieldSlot(body, ctx, place) {
+        live[place.local] = true
+        live[ctx.n_locals + slot] = true
+    } else {
+        SetLocalLive(ctx, place.local, true, live)
+    }
+}
+
+MarkOperandLive(body: &mir.Body, ctx: &BodyContext, op: mir.Operand, live: mut List[bool]) {
     match op {
-        .Copy(place) { live[place.local] = true }
-        .Move(place) { live[place.local] = true }
-        .Extract(place) { live[place.local] = true }
+        .Copy(place) { MarkPlaceLive(body, ctx, place, live) }
+        .Move(place) { MarkPlaceLive(body, ctx, place, live) }
+        .Extract(place) { MarkPlaceLive(body, ctx, place, live) }
         _ {}
     }
 }
 
-ApplyStmtLive(body: &mir.Body, stmt: mir.Stmt, live: mut List[bool]) {
+ApplyStmtLive(body: &mir.Body, ctx: &BodyContext, stmt: mir.Stmt, live: mut List[bool]) {
     match stmt {
         .Assign(place, rvalue, span: _) {
             if place.proj_len == 0 {
-                live[place.local] = false
+                SetLocalLive(ctx, place.local, false, live)
             } else {
-                live[place.local] = true
+                for proj in body.PlaceProjs(place) {
+                    if proj is .Deref {
+                        MarkPlaceLive(body, ctx, place, live)
+                        break
+                    }
+                }
             }
             match rvalue {
-                .Use(op) { MarkOperandLive(op, live) }
-                .Ref(mutable: _, place: rp) { live[rp.local] = true }
-                .Unary(op: _, operand) { MarkOperandLive(operand, live) }
+                .Use(op) { MarkOperandLive(body, ctx, op, live) }
+                .Ref(mutable: _, place: rp) { MarkPlaceLive(body, ctx, rp, live) }
+                .Unary(op: _, operand) { MarkOperandLive(body, ctx, operand, live) }
                 .Binary(op: _, lhs, rhs) {
-                    MarkOperandLive(lhs, live)
-                    MarkOperandLive(rhs, live)
+                    MarkOperandLive(body, ctx, lhs, live)
+                    MarkOperandLive(body, ctx, rhs, live)
                 }
                 .Aggregate(kind: _, ty: _, ops_start, ops_len) {
                     for k in ops_start..ops_start + ops_len {
-                        MarkOperandLive(body.operands[k], live)
+                        MarkOperandLive(body, ctx, body.operands[k], live)
                     }
                 }
-                .Discriminant(place: dp) { live[dp.local] = true }
+                .Discriminant(place: dp) { MarkPlaceLive(body, ctx, dp, live) }
             }
         }
-        .Consume(place, span: _) { live[place.local] = true }
+        .Consume(place, span: _) { MarkPlaceLive(body, ctx, place, live) }
         .DiscardLinear(span: _) {}
-        .ScopeEnd(local, span: _) { live[local] = false }
+        .ScopeEnd(local, span: _) { SetLocalLive(ctx, local, false, live) }
     }
 }
 
-ApplyTermLive(body: &mir.Body, term: mir.Terminator, live: mut List[bool]) {
+ApplyTermLive(body: &mir.Body, ctx: &BodyContext, term: mir.Terminator, live: mut List[bool]) {
     match term {
-        .Branch(cond, then_block: _, else_block: _, span: _) { MarkOperandLive(cond, live) }
+        .Branch(
+            cond,
+            then_block: _,
+            else_block: _,
+            span: _,
+        ) { MarkOperandLive(body, ctx, cond, live) }
         .SwitchInt(discr, targets_start: _, targets_len: _, otherwise: _, span: _) {
-            MarkOperandLive(discr, live)
+            MarkOperandLive(body, ctx, discr, live)
         }
         .Call(callee_sym: _, args_start, args_len, dest, next_block: _, span: _) {
             if d := dest {
                 if d.proj_len == 0 {
-                    live[d.local] = false
+                    SetLocalLive(ctx, d.local, false, live)
                 } else {
-                    live[d.local] = true
+                    MarkPlaceLive(body, ctx, d, live)
                 }
             }
             for k in args_start..args_start + args_len {
-                MarkOperandLive(body.operands[k], live)
+                MarkOperandLive(body, ctx, body.operands[k], live)
             }
         }
         .Return(span: _) {
-            live[0] = true
+            SetLocalLive(ctx, 0, true, live)
             for k in 0..body.param_count {
-                live[1 + k] = true
+                SetLocalLive(ctx, 1 + k, true, live)
             }
         }
         _ {}
@@ -634,11 +674,13 @@ view struct BlockState {
     may_init: List[bool]
     move_sites: List[List[bool]]
     held: List[List[bool]]
+    // Slots after the local fields hold loans stored through each parameter.
     field_held: List[List[bool]]
 }
 
 view struct EmitState {
     emitted_escape: List[bool]
+    reported_linear: List[bool]
     reported_sites: List[bool]
     reported_e0503: List[bool]
     last_uninit_local: int
@@ -646,17 +688,20 @@ view struct EmitState {
     last_uninit_si: int
 }
 
-NewEmitState(a: &Arena, n_loans: int, n_sites: int): OutOfMemory!EmitState from a {
+NewEmitState(a: &Arena, ctx: &BodyContext): OutOfMemory!EmitState from a {
     var emitted_escape := List[bool].New(a)
+    var reported_linear := List[bool].New(a)
     var reported_sites := List[bool].New(a)
     var reported_e0503 := List[bool].New(a)
     try {
-        emitted_escape.Resize(n_loans, false)
-        reported_sites.Resize(n_sites, false)
-        reported_e0503.Resize(n_loans, false)
+        emitted_escape.Resize(ctx.n_loans, false)
+        reported_linear.Resize(ctx.n_locals, false)
+        reported_sites.Resize(ctx.n_sites, false)
+        reported_e0503.Resize(ctx.n_loans, false)
     }
     return EmitState(
         emitted_escape,
+        reported_linear,
         reported_sites,
         reported_e0503,
         last_uninit_local: -1,
@@ -781,7 +826,7 @@ AnalyzeBody(
             ctx.n_locals,
             ctx.n_loans,
             ctx.n_sites,
-            ctx.n_field_slots,
+            ctx.n_field_slots + body.param_count,
             bi != 0,
         )
         var outs := try NewBlockState(
@@ -789,7 +834,7 @@ AnalyzeBody(
             ctx.n_locals,
             ctx.n_loans,
             ctx.n_sites,
-            ctx.n_field_slots,
+            ctx.n_field_slots + body.param_count,
             bi != 0,
         )
         if bi == 0 {
@@ -821,12 +866,12 @@ AnalyzeBody(
         ctx.n_locals,
         ctx.n_loans,
         ctx.n_sites,
-        ctx.n_field_slots,
+        ctx.n_field_slots + body.param_count,
         false,
     )
     var dummy_live := List[bool].New(a)
-    try dummy_live.Resize(ctx.n_locals, false)
-    var dummy_emit := try NewEmitState(a, ctx.n_loans, ctx.n_sites)
+    try dummy_live.Resize(ctx.n_locals + ctx.n_field_slots, false)
+    var dummy_emit := try NewEmitState(a, ctx)
     var summary_changed := false
 
     var changed := true
@@ -881,34 +926,52 @@ AnalyzeBody(
         }
     }
 
-    // Final replay with exact per-statement liveness for conflict checks and flow inference.
-    var es := try NewEmitState(a, ctx.n_loans, ctx.n_sites)
-    for bi in 0..ctx.n_blocks {
-        if !ctx.reachable[bi] { continue }
+    var es := try NewEmitState(a, ctx)
+    // Only the first invalid use of each move site is reported, in reverse postorder.
+    var idx_block := ctx.postorder.Len()
+    for idx_block > 0 {
+        idx_block -= 1
+        bi := ctx.postorder[idx_block]
         blk := &body.blocks[bi]
         n_stmts := blk.stmts.Len()
 
         var live_after := List[List[bool]].New(a)
         for _ in 0..n_stmts {
             var lv := List[bool].New(a)
-            try lv.Resize(ctx.n_locals, false)
+            try lv.Resize(ctx.n_locals + ctx.n_field_slots, false)
             try live_after.Push(lv)
         }
         var cur_live := List[bool].New(a)
-        try cur_live.Resize(ctx.n_locals, false)
+        try cur_live.Resize(ctx.n_locals + ctx.n_field_slots, false)
         CopyVec(mut cur_live, &ctx.live_out[bi])
         var term_live := List[bool].New(a)
-        try term_live.Resize(ctx.n_locals, false)
+        try term_live.Resize(ctx.n_locals + ctx.n_field_slots, false)
         CopyVec(mut term_live, &cur_live)
-        ApplyTermLive(body, blk.term, mut cur_live)
+        ApplyTermLive(body, ctx, blk.term, mut cur_live)
         var si := n_stmts
         for si > 0 {
             si -= 1
             CopyVec(mut live_after[si], &cur_live)
-            ApplyStmtLive(body, blk.stmts[si], mut cur_live)
+            ApplyStmtLive(body, ctx, blk.stmts[si], mut cur_live)
         }
 
         CopyBlockState(mut scratch, &in_states[bi])
+        if emit && ctx.preds[bi].Len() > 1 {
+            for li in 1..ctx.n_locals {
+                if es.reported_linear[li] || scratch.must_init[li] || !scratch.may_init[li] {
+                    continue
+                }
+                loc := &body.locals[li]
+                if typed.types.KindOf(loc.ty) != .Linear { continue }
+                es.reported_linear[li] = true
+                try diags.Push(
+                    .Flow,
+                    "E0402",
+                    "linear value is not consumed on every path",
+                    loc.span,
+                )
+            }
+        }
         for idx in 0..n_stmts {
             if try ReplayStmt(
                 a,
@@ -1021,7 +1084,8 @@ ReplayStmt(
     if body.blocks[bi].stmts[si] is .ScopeEnd(local, span: _) {
         if emit {
             loc := &body.locals[local]
-            if typed.types.KindOf(loc.ty) == .Linear && st.may_init[local] {
+            if typed.types.KindOf(loc.ty) == .Linear && st.may_init[local] && !es.reported_linear[local] {
+                es.reported_linear[local] = true
                 try diags.Push(
                     .Flow,
                     "E0402",
@@ -1029,7 +1093,7 @@ ReplayStmt(
                     loc.span,
                 )
             }
-            var live_closure := try TransitiveLive(a, ctx, &st, live_after)
+            var live_closure := try TransitiveLive(a, body, ctx, &st, live_after)
             for lid in 0..ctx.n_loans {
                 loan := &ctx.loans[lid]
                 if loan.is_param || loan.behind_deref || loan.place.local != local { continue }
@@ -1037,7 +1101,7 @@ ReplayStmt(
                 // Skip _0 (return local): returning a local loan is E0603 at Return, not E0505/E0506.
                 var escaped := false
                 for h in 1..ctx.n_locals {
-                    if h != local && live_closure[h] && st.held[h][lid] {
+                    if h != local && HoldsLiveLoan(ctx, &st, &live_closure, h, lid) {
                         escaped = true
                         break
                     }
@@ -1080,14 +1144,25 @@ ReplayStmt(
     )
 }
 
+HoldsLiveLoan(ctx: &BodyContext, st: &BlockState, live: &List[bool], h: int, lid: int): bool {
+    if !(*live)[h] || !st.held[h][lid] { return false }
+    if ctx.field_slot_len[h] == 0 { return true }
+    for f in 0..ctx.field_slot_len[h] {
+        slot := ctx.field_slot_start[h] + f
+        if (*live)[ctx.n_locals + slot] && st.field_held[slot][lid] { return true }
+    }
+    return false
+}
+
 TransitiveLive(
     a: &Arena,
+    body: &mir.Body,
     ctx: &BodyContext,
     st: &BlockState,
     base_live: &List[bool],
 ): OutOfMemory!List[bool] from a {
     var live := List[bool].New(a)
-    try live.Resize(ctx.n_locals, false)
+    try live.Resize(ctx.n_locals + ctx.n_field_slots, false)
     CopyVec(mut live, base_live)
     var changed := true
     for changed {
@@ -1095,12 +1170,18 @@ TransitiveLive(
         for h in 0..ctx.n_locals {
             if !live[h] { continue }
             for lid in 0..ctx.n_loans {
-                if !st.held[h][lid] { continue }
-                root := ctx.loans[lid].place.local
-                if root >= 0 && root < ctx.n_locals && !live[root] {
-                    live[root] = true
-                    changed = true
+                if !HoldsLiveLoan(ctx, st, &live, h, lid) { continue }
+                place := ctx.loans[lid].place
+                root := place.local
+                if slot := FieldSlot(body, ctx, place) {
+                    if !live[ctx.n_locals + slot] { changed = true }
+                } else {
+                    if !live[root] { changed = true }
+                    for f in 0..ctx.field_slot_len[root] {
+                        if !live[ctx.n_locals + ctx.field_slot_start[root] + f] { changed = true }
+                    }
                 }
+                MarkPlaceLive(body, ctx, place, mut live)
             }
         }
     }
@@ -1109,16 +1190,17 @@ TransitiveLive(
 
 LiveWithExtraOp(
     a: &Arena,
+    body: &mir.Body,
     ctx: &BodyContext,
     st: &BlockState,
     live_after: &List[bool],
     extra: mir.Operand,
 ): OutOfMemory!List[bool] from a {
     var base := List[bool].New(a)
-    try base.Resize(ctx.n_locals, false)
+    try base.Resize(ctx.n_locals + ctx.n_field_slots, false)
     CopyVec(mut base, live_after)
-    MarkOperandLive(extra, mut base)
-    return try TransitiveLive(a, ctx, st, &base)
+    MarkOperandLive(body, ctx, extra, mut base)
+    return try TransitiveLive(a, body, ctx, st, &base)
 }
 
 LiveWithLaterOps(
@@ -1132,12 +1214,12 @@ LiveWithLaterOps(
     after_k: int,
 ): OutOfMemory!List[bool] from a {
     var base := List[bool].New(a)
-    try base.Resize(ctx.n_locals, false)
+    try base.Resize(ctx.n_locals + ctx.n_field_slots, false)
     CopyVec(mut base, live_after)
     for j in after_k + 1..ops_len {
-        MarkOperandLive(body.operands[ops_start + j], mut base)
+        MarkOperandLive(body, ctx, body.operands[ops_start + j], mut base)
     }
-    return try TransitiveLive(a, ctx, st, &base)
+    return try TransitiveLive(a, body, ctx, st, &base)
 }
 
 PlacesOverlap(body: &mir.Body, access: mir.Place, loan: mir.Place, shallow: bool): bool {
@@ -1181,7 +1263,7 @@ FindLiveConflict(
         if !PlacesOverlap(body, access, loan.place, shallow) { continue }
         for h in 0..ctx.n_locals {
             if h == exclude_holder { continue }
-            if (*live)[h] && st.held[h][lid] { return lid }
+            if HoldsLiveLoan(ctx, st, live, h, lid) { return lid }
         }
     }
     return -1
@@ -1312,17 +1394,53 @@ ReadPlaceLoans(
     ctx: &BodyContext,
     st: &BlockState,
     place: mir.Place,
-    saw_deref: bool,
     out_loans: mut List[bool],
 ) {
-    if !saw_deref && place.proj_len >= 1 {
-        projs := body.PlaceProjs(place)
-        if projs[0] is .Field(index: fidx), fidx < ctx.field_slot_len[place.local] {
-            UnionVec(out_loans, &st.field_held[ctx.field_slot_start[place.local] + fidx])
-            return
-        }
+    if slot := FieldSlot(body, ctx, place) {
+        UnionVec(out_loans, &st.field_held[slot])
+        return
     }
     UnionVec(out_loans, &st.held[place.local])
+}
+
+ReadValueLoans(
+    body: &mir.Body,
+    ctx: &BodyContext,
+    st: &BlockState,
+    place: mir.Place,
+    out_loans: mut List[bool],
+) {
+    projs := body.PlaceProjs(place)
+    if projs.Len() == 0 || !(projs[0] is .Deref) {
+        ReadPlaceLoans(body, ctx, st, place, out_loans)
+        return
+    }
+    Behind(body, ctx, st, &st.held[place.local], StoreField(body, place), out_loans)
+}
+
+// A load takes loans from the referenced value. An inferred call reads them after its stores.
+Behind(
+    body: &mir.Body,
+    ctx: &BodyContext,
+    st: &BlockState,
+    holders: &List[bool],
+    field: int,
+    out_loans: mut List[bool],
+) {
+    for lid in 0..ctx.n_loans {
+        if !(*holders)[lid] { continue }
+        loan := &ctx.loans[lid]
+        if loan.is_param {
+            out_loans[body.param_count + loan.param_idx] = true
+        } else if !loan.behind_deref {
+            root := loan.place.local
+            if loan.place.proj_len == 0 && field >= 0 && field < ctx.field_slot_len[root] {
+                UnionVec(out_loans, &st.field_held[ctx.field_slot_start[root] + field])
+            } else {
+                ReadPlaceLoans(body, ctx, st, loan.place, out_loans)
+            }
+        }
+    }
 }
 
 ProcessOperand(
@@ -1363,7 +1481,7 @@ ProcessOperand(
                 }
             }
             if typed.types.IsCarrier(props.ty) {
-                ReadPlaceLoans(body, ctx, &st, place, props.saw_deref, out_loans)
+                ReadValueLoans(body, ctx, &st, place, out_loans)
             }
         }
         .Move(place) {
@@ -1410,8 +1528,8 @@ ProcessOperand(
                     }
                 }
             }
-            if typed.types.IsCarrier(props.ty) {
-                ReadPlaceLoans(body, ctx, &st, place, props.saw_deref, out_loans)
+            if place.proj_len == 0 && typed.types.IsCarrier(props.ty) {
+                ReadValueLoans(body, ctx, &st, place, out_loans)
             }
             if place.proj_len == 0 && !props.saw_deref {
                 st.must_init[place.local] = false
@@ -1446,15 +1564,42 @@ ProcessOperand(
                 }
             }
             if typed.types.IsCarrier(props.ty) {
-                ReadPlaceLoans(body, ctx, &st, place, props.saw_deref, out_loans)
+                ReadValueLoans(body, ctx, &st, place, out_loans)
             }
         }
         _ {}
     }
 }
 
-RecordStoreThroughLoans(
+StoreField(body: &mir.Body, place: mir.Place): int {
+    projs := body.PlaceProjs(place)
+    if projs.Len() >= 2 && projs[0] is .Deref, projs[1] is .Field(index) { return index }
+    return -1
+}
+
+StoreTargets(
+    a: &Arena,
+    body: &mir.Body,
     ctx: &BodyContext,
+    st: &BlockState,
+    holders: &List[bool],
+    field: int,
+): OutOfMemory!List[bool] from a {
+    var targets := List[bool].New(a)
+    try targets.Resize(ctx.n_loans, false)
+    Behind(body, ctx, st, holders, field, mut targets)
+    for param in 0..body.param_count {
+        if (*holders)[param] || (*holders)[body.param_count + param] {
+            UnionVec(mut targets, &st.field_held[ctx.n_field_slots + param])
+        }
+    }
+    return targets
+}
+
+RecordStoreThroughLoans(
+    body: &mir.Body,
+    ctx: &BodyContext,
+    field: int,
     st: mut BlockState,
     target_loans: &List[bool],
     value_loans: &List[bool],
@@ -1473,13 +1618,26 @@ RecordStoreThroughLoans(
             if !(*value_loans)[vid] { continue }
             vloan := &ctx.loans[vid]
             if tloan.is_param {
+                st.field_held[ctx.n_field_slots + tloan.param_idx][vid] = true
                 if vloan.is_param {
-                    if summaries[fi].inferred {
-                        if !summaries[fi].into_mask[vloan.param_idx][tloan.param_idx] {
-                            summaries[fi].into_mask[vloan.param_idx][tloan.param_idx] = true
-                            summary_changed = true
+                    var known := false
+                    target := if summaries[fi].inferred { tid } else { tloan.param_idx }
+                    for edge in &summaries[fi].stores {
+                        if edge.source == vloan.param_idx && edge.target == target &&
+                            (edge.field < 0 || edge.field == field) {
+                            known = true
+                            break
                         }
-                    } else if emit && !summaries[fi].into_mask[vloan.param_idx][tloan.param_idx] {
+                    }
+                    if known { continue }
+                    if summaries[fi].inferred {
+                        try summaries[fi].stores.Push(Store(
+                            source: vloan.param_idx,
+                            target: tid,
+                            field,
+                        ))
+                        summary_changed = true
+                    } else if emit {
                         try diags.Push(
                             .Flow,
                             "E0604",
@@ -1496,16 +1654,49 @@ RecordStoreThroughLoans(
                     )
                 }
             }
-            // R11: a stored loan becomes reachable from the target root (including parameter roots).
+            // A parameter's referent models an external store, separate from its own provenance.
+            if tloan.is_param || tloan.behind_deref { continue }
             st.held[root][vid] = true
-            fstart := ctx.field_slot_start[root]
-            flen := ctx.field_slot_len[root]
-            for f in 0..flen {
-                st.field_held[fstart + f][vid] = true
+            if slot := FieldSlot(body, ctx, tloan.place) {
+                st.field_held[slot][vid] = true
+            } else {
+                for f in 0..ctx.field_slot_len[root] {
+                    if field < 0 || f == field {
+                        st.field_held[ctx.field_slot_start[root] + f][vid] = true
+                    }
+                }
             }
         }
     }
     return summary_changed
+}
+
+// A whole mutable borrow can exchange compatible fields without a store clause.
+MergeMutableFields(
+    body: &mir.Body,
+    types: &check.TypeTable,
+    ctx: &BodyContext,
+    st: mut BlockState,
+    root: int,
+) {
+    if ctx.field_slot_len[root] < 2 { return }
+    if types.Get(body.locals[root].ty) is .Struct(decl_id) {
+        info := &types.structs[decl_id]
+        start := ctx.field_slot_start[root]
+        for i in 0..info.fields_len {
+            dst := types.field_infos[info.fields_start + i].ty
+            if !types.IsCarrier(dst) { continue }
+            for j in 0..info.fields_len {
+                if i == j { continue }
+                src := types.field_infos[info.fields_start + j].ty
+                if dst == src || info.is_view {
+                    for lid in 0..ctx.n_loans {
+                        if st.field_held[start + j][lid] { st.field_held[start + i][lid] = true }
+                    }
+                }
+            }
+        }
+    }
 }
 
 TransferStmt(
@@ -1532,7 +1723,7 @@ TransferStmt(
             dprops := InspectPlace(body, &typed.types, place)
             dloc := &body.locals[place.local]
             var live := if emit {
-                try TransitiveLive(a, ctx, &st, live_after)
+                try TransitiveLive(a, body, ctx, &st, live_after)
             } else {
                 List[bool].New(a)
             }
@@ -1655,6 +1846,9 @@ TransferStmt(
                             }
                         }
                     }
+                    if mutable && ref_place.proj_len == 0 {
+                        MergeMutableFields(body, &typed.types, ctx, st, ref_place.local)
+                    }
                     // Self-reborrow overwriting `a` (`a = mut *a`) inherits `a`'s underlying
                     // loans without adding a self-referential loan on `a`.
                     self_reborrow := !dprops.saw_deref && place.proj_len == 0 && rprops.saw_deref &&
@@ -1663,7 +1857,7 @@ TransferStmt(
                     if lid >= 0 && !self_reborrow { rv_loans[lid] = true }
                     // R8/R12: borrowing through a reference also carries the loans held by that reference.
                     if rprops.saw_deref {
-                        UnionVec(mut rv_loans, &st.held[ref_place.local])
+                        ReadPlaceLoans(body, ctx, &st, ref_place, mut rv_loans)
                     }
                 }
                 .Unary(op: _, operand) {
@@ -1687,7 +1881,7 @@ TransferStmt(
                 }
                 .Binary(op: _, lhs, rhs) {
                     var lhs_live := if emit {
-                        try LiveWithExtraOp(a, ctx, &st, live_after, rhs)
+                        try LiveWithExtraOp(a, body, ctx, &st, live_after, rhs)
                     } else {
                         List[bool].New(a)
                     }
@@ -1863,9 +2057,29 @@ TransferStmt(
                 if AnyTrue(&rv_loans) {
                     var target_loans := List[bool].New(a)
                     try target_loans.Resize(ctx.n_loans, false)
-                    UnionVec(mut target_loans, &st.held[place.local])
+                    ReadPlaceLoans(body, ctx, &st, place, mut target_loans)
+                    var field := StoreField(body, place)
+                    var crossed := false
+                    for proj in body.PlaceProjs(place) {
+                        if proj is .Deref {
+                            if crossed {
+                                target_loans = try StoreTargets(
+                                    a,
+                                    body,
+                                    ctx,
+                                    &st,
+                                    &target_loans,
+                                    field,
+                                )
+                            }
+                            crossed = true
+                        }
+                    }
+                    if body.locals[place.local].kind != .Param { field = -1 }
                     if try RecordStoreThroughLoans(
+                        body,
                         ctx,
+                        field,
                         st,
                         &target_loans,
                         &rv_loans,
@@ -1880,13 +2094,12 @@ TransferStmt(
                 }
             } else if !dprops.saw_deref {
                 if place.proj_len == 0 {
-                    // Overwriting a live unconsumed linear local leaks it (E0402).
                     if emit && typed.types.KindOf(dloc.ty) == .Linear && st.may_init[place.local] {
                         try diags.Push(
                             .Flow,
                             "E0402",
                             "linear value is overwritten without being consumed",
-                            dloc.span,
+                            span,
                         )
                     }
                     st.must_init[place.local] = true
@@ -1945,7 +2158,7 @@ TransferStmt(
         }
         .Consume(place, span) {
             var live := if emit {
-                try TransitiveLive(a, ctx, &st, live_after)
+                try TransitiveLive(a, body, ctx, &st, live_after)
             } else {
                 List[bool].New(a)
             }
@@ -2004,7 +2217,7 @@ TransferTerm(
     site := ctx.term_site[bi]
     var summary_changed := false
     var live := if emit {
-        try TransitiveLive(a, ctx, &st, live_after)
+        try TransitiveLive(a, body, ctx, &st, live_after)
     } else {
         List[bool].New(a)
     }
@@ -2085,38 +2298,38 @@ TransferTerm(
             }
 
             callee_fi := res.symbols[callee_sym].decl_index
-            // Snapshot callee masks so calling self (recursion) does not alias summaries[fi].
-            var from_snap := List[bool].New(a)
-            try from_snap.Resize(args_len, false)
-            for p in 0..args_len {
-                if p < summaries[callee_fi].from_mask.Len() {
-                    from_snap[p] = summaries[callee_fi].from_mask[p]
-                }
-            }
-            var into_pairs := List[check.IntoEdge].New(a)
-            for s in 0..summaries[callee_fi].into_mask.Len() {
-                for d in 0..summaries[callee_fi].into_mask[s].Len() {
-                    if summaries[callee_fi].into_mask[s][d] {
-                        try into_pairs.Push(check.IntoEdge(src_param: s, dst_param: d))
-                    }
-                }
-            }
-
-            for edge in &into_pairs {
-                if edge.src_param < args_len && edge.dst_param < args_len {
-                    if try RecordStoreThroughLoans(
+            // Recursion may extend the caller's own store list during this traversal.
+            var stores := List[Store].New(a)
+            try stores.Extend(summaries[callee_fi].stores[..])
+            for edge in &stores {
+                indirect := edge.target >= args_len
+                var targets := if indirect {
+                    try StoreTargets(
+                        a,
+                        body,
                         ctx,
-                        st,
-                        &arg_loans[edge.dst_param],
-                        &arg_loans[edge.src_param],
-                        summaries,
-                        fi,
-                        span,
-                        emit,
-                        diags,
-                    ) {
-                        summary_changed = true
-                    }
+                        &st,
+                        &arg_loans[edge.target - args_len],
+                        edge.field,
+                    )
+                } else {
+                    List[bool].New(a)
+                }
+                target := if indirect { &targets } else { &arg_loans[edge.target] }
+                if try RecordStoreThroughLoans(
+                    body,
+                    ctx,
+                    if indirect { -1 } else { edge.field },
+                    st,
+                    target,
+                    &arg_loans[edge.source],
+                    summaries,
+                    fi,
+                    span,
+                    emit,
+                    diags,
+                ) {
+                    summary_changed = true
                 }
             }
 
@@ -2124,7 +2337,17 @@ TransferTerm(
                 var res_loans := List[bool].New(a)
                 try res_loans.Resize(ctx.n_loans, false)
                 for p in 0..args_len {
-                    if from_snap[p] {
+                    if summaries[callee_fi].from_mask[args_len + p] {
+                        var inner := List[bool].New(a)
+                        try inner.Resize(ctx.n_loans, false)
+                        Behind(body, ctx, &st, &arg_loans[p], -1, mut inner)
+                        try arg_loans.Push(inner)
+                    } else {
+                        try arg_loans.Push(List[bool].New(a))
+                    }
+                }
+                for p in 0..arg_loans.Len() {
+                    if summaries[callee_fi].from_mask[p] {
                         UnionVec(mut res_loans, &arg_loans[p])
                     }
                 }
@@ -2135,7 +2358,16 @@ TransferTerm(
                     CopyVec(mut st.held[dplace.local], &res_loans)
                     fstart := ctx.field_slot_start[dplace.local]
                     for f in 0..ctx.field_slot_len[dplace.local] {
-                        CopyVec(mut st.field_held[fstart + f], &res_loans)
+                        if f < summaries[callee_fi].result_fields.Len() {
+                            ClearBoolList(mut st.field_held[fstart + f])
+                            for p in 0..arg_loans.Len() {
+                                if summaries[callee_fi].result_fields[f][p] {
+                                    UnionVec(mut st.field_held[fstart + f], &arg_loans[p])
+                                }
+                            }
+                        } else {
+                            CopyVec(mut st.field_held[fstart + f], &res_loans)
+                        }
                     }
                 } else {
                     ClearLocalHeld(ctx, st, dplace.local)
@@ -2148,8 +2380,15 @@ TransferTerm(
                 loan := &ctx.loans[lid]
                 if loan.is_param {
                     if summaries[fi].inferred {
-                        if !summaries[fi].from_mask[loan.param_idx] {
-                            summaries[fi].from_mask[loan.param_idx] = true
+                        for f in 0..summaries[fi].result_fields.Len() {
+                            if st.field_held[ctx.field_slot_start[0] + f][lid] &&
+                                !summaries[fi].result_fields[f][lid] {
+                                summaries[fi].result_fields[f][lid] = true
+                                summary_changed = true
+                            }
+                        }
+                        if !summaries[fi].from_mask[lid] {
+                            summaries[fi].from_mask[lid] = true
                             summary_changed = true
                         }
                     } else if emit && !summaries[fi].from_mask[loan.param_idx] {
@@ -2250,8 +2489,119 @@ test "MIR dataflow checks E0404 on immutable locals, parameters, loops, and comp
     Assert(!loop_scoped.HasErrors())
 }
 
+test "a projected use keeps only its carrier field live" (sys: &System) {
+    disjoint := try RunPipeline(
+        sys.arena,
+        "struct S {\n    r: &int\n}\nstruct Pair {\n    a: S\n    b: S\n}\nF(): int {\n    var x := 1\n    y := 2\n    p := Pair(a: S(r: &x), b: S(r: &y))\n    x = 3\n    return *p.b.r\n}\n",
+    )
+    Assert(!disjoint.HasErrors())
+    conflict := try RunPipeline(
+        sys.arena,
+        "struct S {\n    r: &int\n}\nstruct Pair {\n    a: S\n    b: S\n}\nF(): int {\n    var x := 1\n    y := 2\n    p := Pair(a: S(r: &x), b: S(r: &y))\n    x = 3\n    return *p.a.r\n}\n",
+    )
+    Assert(conflict.Len() == 1 && conflict.Items()[0].code == "E0502")
+}
+
+test "a move after a partial linear join reports both failures" (sys: &System) {
+    var diags := try RunPipeline(
+        sys.arena,
+        "linear struct H {\n    id: int\n}\nClose(h: H) {\n    H(id) := h\n    _ = id\n}\nF(c: bool) {\n    h := H(id: 1)\n    for {\n        if c {\n            Close(h)\n            break\n        }\n        break\n    }\n    Close(h)\n}\n",
+    )
+    diags.Sort()
+    Assert(diags.Len() == 2)
+    Assert(diags.Items()[0].code == "E0402" && diags.Items()[1].code == "E0401")
+}
+
+test "wildcard matches consume owned unique enums and preserve linear obligations" (sys: &System) {
+    moved := try RunPipeline(
+        sys.arena,
+        "enum E {\n    A(r: mut i32)\n    B\n}\nF(e: E) {\n    match e { _ {} }\n    match e { _ {} }\n}\n",
+    )
+    Assert(moved.Len() == 1 && moved.Items()[0].code == "E0401")
+    Assert(moved.EarliestPhase() is some(.Flow))
+    borrowed := try RunPipeline(
+        sys.arena,
+        "enum E {\n    A(r: mut i32)\n    B\n}\nF(e: &E) {\n    match e { _ {} }\n    match e { _ {} }\n}\n",
+    )
+    Assert(!borrowed.HasErrors())
+    linear_enum := try RunPipeline(
+        sys.arena,
+        "linear struct T {\n    n: int\n}\nenum E {\n    A(r: T)\n    B\n}\nF(e: E) { match e { _ {} } }\n",
+    )
+    Assert(linear_enum.Len() == 1 && linear_enum.Items()[0].code == "E0402")
+}
+
+test "moves into match temporaries preserve the remaining linear payloads" (sys: &System) {
+    var lost := try RunPipeline(
+        sys.arena,
+        "linear struct H {\n    id: int\n}\nenum E {\n    A(h: H)\n    B\n}\nF(e: E): E {\n    match e { _ {} }\n    return e\n}\n",
+    )
+    lost.Sort()
+    Assert(lost.Len() == 2)
+    Assert(lost.Items()[0].code == "E0402" && lost.Items()[1].code == "E0401")
+    narrowed := try RunPipeline(
+        sys.arena,
+        "linear struct H {\n    id: int\n}\nenum E {\n    A(h: H)\n    B\n}\nF(e: E) {\n    match e {\n        .A(h) {\n            H(id) := h\n            _ = id\n        }\n        _ {}\n    }\n}\n",
+    )
+    Assert(!narrowed.HasErrors())
+    moved := try RunPipeline(
+        sys.arena,
+        "view struct C {\n    n: int\n}\nF(c: C) {\n    match c { _ {} }\n    _ = c.n\n}\n",
+    )
+    Assert(moved.Len() == 1 && moved.Items()[0].code == "E0401")
+}
+
+test "moves from earlier iterations reach break blocks and overwrites retain their span" (sys: &System) {
+    var loop_exit := try RunPipeline(
+        sys.arena,
+        "linear struct H {\n    id: int\n}\nClose(h: H) {\n    H(id) := h\n    _ = id\n}\nF(c: bool) {\n    h := H(id: 1)\n    for {\n        if c {\n            Close(h)\n            break\n        }\n        Close(h)\n        continue\n    }\n}\n",
+    )
+    loop_exit.Sort()
+    Assert(loop_exit.Len() == 2)
+    Assert(loop_exit.Items()[0].code == "E0402" && loop_exit.Items()[1].code == "E0405")
+    var nested := try RunPipeline(
+        sys.arena,
+        "linear struct H {\n    id: int\n}\nClose(h: H) {\n    H(id) := h\n    _ = id\n}\nF(c: bool) {\n    h := H(id: 1)\n    for c {\n        if c { Close(h) }\n    }\n    Close(h)\n}\n",
+    )
+    nested.Sort()
+    Assert(nested.Len() == 2)
+    Assert(nested.Items()[0].code == "E0402" && nested.Items()[1].code == "E0405")
+    var overwrite := try RunPipeline(
+        sys.arena,
+        "linear struct H {\n    id: int\n}\nClose(h: H) {\n    H(id) := h\n    _ = id\n}\nF(c: bool) {\n    var h := H(id: 1)\n    for c { Close(h) }\n    h = H(id: 2)\n    Close(h)\n}\n",
+    )
+    overwrite.Sort()
+    Assert(overwrite.Len() == 3)
+    Assert(overwrite.Items()[0].code == "E0402" && overwrite.Items()[1].code == "E0405")
+    Assert(overwrite.Items()[2].code == "E0402")
+}
+
+test "field sources survive calls, indirect reads, and targeted stores" (sys: &System) {
+    for src in [
+        "Load(b: &&int): &int { return *b }\nF(p: &int): &int {\n    cell := p\n    return Load(&cell)\n}\n",
+        "Save(b: mut &int, v: &int): &int {\n    *b = v\n    return *b\n}\nF(p: &int): int {\n    var cell := p\n    r := Save(mut cell, p)\n    cell = p\n    return *r\n}\n",
+        "struct Pair {\n    a: &int\n    b: &int\n}\nCreate(x: &int, y: &int): Pair { return Pair(a: x, b: y) }\nF(p: &int): &int {\n    x := 1\n    return Create(&x, p).b\n}\n",
+        "struct Pair {\n    a: &int\n    b: &int\n}\nF(): int {\n    var x := 1\n    y := 2\n    p := Pair(a: &x, b: &y)\n    r := &p\n    b := r.b\n    x = 3\n    return *b\n}\n",
+        "struct Pair {\n    a: &int\n    b: &int\n}\nF(): int {\n    x := 1\n    var y := 2\n    var p := Pair(a: &x, b: &x)\n    r := mut p.a\n    *r = &y\n    y = 3\n    return *p.b\n}\n",
+        "struct Pair {\n    a: &int\n    b: &int\n}\nSet(p: mut Pair, v: &int) { p.a = v }\nF(): int {\n    x := 1\n    var y := 2\n    var p := Pair(a: &x, b: &x)\n    Set(mut p, &y)\n    y = 3\n    return *p.b\n}\n",
+        "export F(a: &int into b, b: mut &int): &int from b {\n    *b = a\n    return *b\n}\n",
+    ] {
+        ok := try RunPipeline(sys.arena, src)
+        Assert(!ok.HasErrors())
+    }
+    merged := try RunPipeline(
+        sys.arena,
+        "struct Pair {\n    a: &int\n    b: &int\n}\nF(): int {\n    var x := 1\n    y := 2\n    var p := Pair(a: &x, b: &y)\n    q := mut p\n    q.a = &y\n    x = 3\n    return *p.b\n}\n",
+    )
+    Assert(merged.Len() == 1 && merged.Items()[0].code == "E0502")
+}
+
 test "MIR borrow checker enforces moves, linear values, loan conflicts, and flows" (sys: &System) {
     flow_cases := [
+        (src: "struct S {\n    r: mut int\n}\nTake(a: mut int) { *a += 1 }\nF(s: S) { Take(s.r) }\n", code: "E0409"),
+        (src: "enum E {\n    A(v: int)\n}\nF(e: &E) { match mut e { .A(v) { _ = v } } }\n", code: "E0507"),
+        (src: "F(p: &int): &int {\n    x := 1\n    var q := p\n    var r := mut q\n    **(mut r) = &x\n    return q\n}\n", code: "E0603"),
+        (src: "Set(s: mut mut &int, v: &int) { **s = v }\nF(p: &int): &int {\n    x := 1\n    var q := p\n    var r := mut q\n    Set(mut r, &x)\n    return q\n}\n", code: "E0603"),
         (src: "linear struct H {\n    id: i32\n}\nClose(h: H) {\n    H(id) := h\n    _ = id\n}\nF() {\n    h := H(id: 1)\n    Close(h)\n    Close(h)\n}\n", code: "E0401"),
         (src: "linear struct H {\n    id: i32\n}\nF() {\n    h := H(id: 1)\n    _ = h.id\n}\n", code: "E0402"),
         (src: "linear struct H {\n    id: i32\n}\nF() {\n    _ = H(id: 1)\n}\n", code: "E0402"),
@@ -2288,7 +2638,6 @@ test "MIR borrow checker enforces moves, linear values, loan conflicts, and flow
         Assert(diags.EarliestPhase() is some(.Flow))
     }
 
-    // Disjoint nested field borrows, R13 literals, var ref rebinds, and field overwrites pass.
     for ok_src in [
         "struct P {\n    x: i32\n    y: i32\n}\nF(): i32 {\n    var p := P(x: 1, y: 2)\n    a := &p.x\n    p.y = 4\n    v := *a\n    b := mut p.x\n    *b += p.y\n    return v + p.x\n}\n",
         "struct Inner {\n    x: i32\n    y: i32\n}\nstruct Outer {\n    a: Inner\n    b: Inner\n}\nF(): i32 {\n    var o := Outer(a: Inner(x: 1, y: 2), b: Inner(x: 3, y: 4))\n    r1 := mut o.a.x\n    r2 := mut o.a.y\n    *r1 += 1\n    *r2 += 2\n    return o.a.x + o.a.y\n}\n",

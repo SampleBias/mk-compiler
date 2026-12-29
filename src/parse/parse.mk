@@ -83,7 +83,6 @@ export struct VariantDecl {
 export struct EnumDecl {
     export name_tok: int
     export exported: bool
-    export is_linear: bool
     export variants_start: int
     export variants_len: int
     export span: load.Span
@@ -332,11 +331,16 @@ Parser.TopItem(
         return
     }
     if self.Kind() == .KwEnum {
+        if is_linear {
+            try self.Record(diags, "E0101", "expected struct after linear", self.at)
+            try self.Record(diags, "E0102", "enum is a keyword", self.at)
+            fail Stop
+        }
         if is_plain || is_view {
             try self.Record(diags, "E0101", "invalid enum modifier", self.at)
             fail Stop
         }
-        try self.EnumItem(ast, start_span, exported, is_linear, diags)
+        try self.EnumItem(ast, start_span, exported, diags)
         return
     }
     if is_plain || is_view || is_linear {
@@ -406,7 +410,6 @@ Parser.EnumItem(
     ast: mut Ast,
     start_span: load.Span,
     exported: bool,
-    is_linear: bool,
     diags: mut diag.DiagList,
 ): Stop|OutOfMemory!void {
     self.Advance()
@@ -473,7 +476,6 @@ Parser.EnumItem(
     try ast.enums.Push(EnumDecl(
         name_tok,
         exported,
-        is_linear,
         variants_start,
         variants_len,
         span: JoinSpan(start_span, self.tokens[close_tok].span),
@@ -1659,6 +1661,15 @@ test "precedence, nested calls, control flow, and loop errors match stage 0" (sy
         _ = try File(sys.arena, &f, t[..], mut d)
         Assert(d.Len() == 1 && d.Items()[0].code == "E0101")
     }
+}
+
+test "linear is a struct modifier" (sys: &System) {
+    file := try load.SourceFile.New(sys.arena, 0, "e.mk", "linear enum E {\n    A\n}\n")
+    tokens := try lex.ScanFile(sys.arena, &file)
+    var diags := diag.DiagList.New(sys.arena)
+    _ = try File(sys.arena, &file, tokens[..], mut diags)
+    Assert(diags.Len() == 2)
+    Assert(diags.Items()[0].code == "E0101" && diags.Items()[1].code == "E0102")
 }
 
 test "empty file, truncated body, and syntax outside the slice" (sys: &System) {

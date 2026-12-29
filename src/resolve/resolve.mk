@@ -322,30 +322,35 @@ Resolver.ResolveType(
             try self.ResolveType(a, source, res, ast, inner, diags)
         }
         .Named(tok, span) {
-            name := lex.Text(source, self.tokens[tok])
-            if ScalarPrimNames[..].Has(&name) { return }
-            if sym := self.module_exact.Get(&name) {
-                k := res.symbols[*sym].kind
-                if k == .Struct || k == .Enum {
-                    res.type_targets[type_id] = *sym
-                    res.sym_used[*sym] = true
-                    return
-                }
-            }
-            if ReservedNames[..].Has(&name) || PreludeNames[..].Has(&name) { return }
-            key := try Fold(a, name)
-            if d := self.module_folded.Get(&key), d.count == 1 {
-                try diags.Push(
-                    .Names,
-                    "E0207",
-                    "incorrect spelling or casing for this name",
-                    span,
-                )
-                return
-            }
-            try diags.Push(.Names, "E0201", "unknown type name", span)
+            sym := try self.ResolveTypeName(a, source, res, tok, span, diags)
+            res.type_targets[type_id] = sym
         }
     }
+}
+
+Resolver.ResolveTypeName(
+    &self,
+    a: &Arena,
+    source: str,
+    res: mut Resolution,
+    tok: int,
+    span: load.Span,
+    diags: mut diag.DiagList,
+): OutOfMemory!int {
+    name := lex.Text(source, self.tokens[tok])
+    if ScalarPrimNames[..].Has(&name) { return -1 }
+    if sym := self.module_exact.Get(&name) {
+        res.sym_used[*sym] = true
+        return *sym
+    }
+    if ReservedNames[..].Has(&name) || PreludeNames[..].Has(&name) { return -1 }
+    key := try Fold(a, name)
+    if d := self.module_folded.Get(&key), d.count == 1 {
+        try diags.Push(.Names, "E0207", "incorrect spelling or casing for this name", span)
+    } else {
+        try diags.Push(.Names, "E0201", "unknown type name", span)
+    }
+    return -1
 }
 
 Resolver.ResolveStmts(
@@ -464,17 +469,20 @@ Resolver.ResolveStmts(
                         span: _,
                     ) {
                         if et := enum_tok {
-                            ename := lex.Text(source, self.tokens[et])
-                            if sym := self.module_exact.Get(&ename), res.symbols[*sym].kind == .Enum {
-                                res.arm_enum_syms[ai] = *sym
-                                res.sym_used[*sym] = true
+                            name := lex.Text(source, self.tokens[et])
+                            if local := self.LookupExact(scope_id, &name) {
+                                res.sym_used[local] = true
+                                res.arm_enum_syms[ai] = local
                             } else {
-                                try diags.Push(
-                                    .Names,
-                                    "E0201",
-                                    "unknown enum name",
+                                sym := try self.ResolveTypeName(
+                                    a,
+                                    source,
+                                    res,
+                                    et,
                                     self.tokens[et].span,
+                                    diags,
                                 )
+                                res.arm_enum_syms[ai] = sym
                             }
                         }
                         for pfi in fields_start..fields_start + fields_len {
@@ -849,7 +857,7 @@ Resolver.ResolveName(
     return -1
 }
 
-Fold(a: &Arena, name: str): OutOfMemory!str from a {
+export Fold(a: &Arena, name: str): OutOfMemory!str from a {
     lower := try name.ToLower(a)
     return try lower.Replace(a, "_", "")
 }
@@ -1088,6 +1096,7 @@ test "unbound names, misspellings, and prelude references have distinct diagnost
     }
 
     misspelled := [
+        "enum Color {\n    Red\n    Blue\n}\nF(c: Color) {\n    match c {\n        color.Red {}\n        _ {}\n    }\n}",
         "F(n_il: int): int { return nil }",
         "F(n_ull: int): int { return null }",
         "F(): bool { return TRUE }",

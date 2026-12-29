@@ -71,7 +71,6 @@ export struct VariantInfo {
 export struct EnumInfo {
     export name: str
     export exported: bool
-    export is_linear: bool
     export kind: ValueKind
     export carrier: bool
     export variants_start: int
@@ -195,16 +194,28 @@ export TypeTable.FindStructField(&self, sid: int, name: str): ?(index: int, ty: 
     return none
 }
 
-export TypeTable.FindEnumVariant(
+TypeTable.ResolveVariant(
     &self,
+    a: &Arena,
     eid: int,
     name: str,
-): ?(index: int, info: VariantInfo) from self {
+    span: load.Span,
+    diags: mut diag.DiagList,
+): OutOfMemory!?(index: int, info: VariantInfo) from self {
     einfo := &self.enums[eid]
     for k in 0..einfo.variants_len {
         v := self.variants[einfo.variants_start + k]
         if v.name == name { return some((index: k, info: v)) }
     }
+    key := try resolve.Fold(a, name)
+    for k in 0..einfo.variants_len {
+        v := self.variants[einfo.variants_start + k]
+        if try resolve.Fold(a, v.name) == key {
+            try diags.Push(.Types, "E0207", "incorrect spelling or casing for this variant", span)
+            return some((index: k, info: v))
+        }
+    }
+    try diags.Push(.Types, "E0203", "unknown enum variant", span)
     return none
 }
 
@@ -384,12 +395,10 @@ RegisterNominalTypes(
         out.enum_types[ei] = ty
         sym := res.enum_syms[ei]
         if sym >= 0 { out.sym_types[sym] = ty }
-        base_kind := if ed.is_linear { ValueKind.Linear } else { ValueKind.Plain }
         try out.types.enums.Push(EnumInfo(
             name,
             exported: ed.exported,
-            is_linear: ed.is_linear,
-            kind: base_kind,
+            kind: .Plain,
             carrier: false,
             variants_start: 0,
             variants_len: 0,
@@ -699,7 +708,10 @@ ResolveTypeExpr(
         }
         .Named(tok, span) {
             sym := res.type_targets[type_id]
-            if sym >= 0 {
+            if sym >= 0 && res.symbols[sym].kind == .Function {
+                try diags.Push(.Types, "E0301", "function name used as a type", span)
+                TyError
+            } else if sym >= 0 {
                 out.sym_types[sym]
             } else {
                 ty := ReadType(lex.Text(source, tokens[tok])) else {
@@ -871,7 +883,7 @@ Body(
         f.stmts_len,
         diags,
     )
-    if result != TyVoid && flow.exits_normally {
+    if result != TyVoid && result != TyError && flow.exits_normally {
         try diags.Push(
             .Types,
             "E0805",
@@ -1173,7 +1185,7 @@ CheckStmt(
                         some(result),
                         diags,
                     )
-                    if ty != TyError && ty != result {
+                    if result != TyError && ty != TyError && ty != result {
                         try diags.Push(
                             .Types,
                             "E0301",
@@ -1182,7 +1194,7 @@ CheckStmt(
                         )
                     }
                 }
-            } else if result != TyVoid {
+            } else if result != TyVoid && result != TyError {
                 try diags.Push(
                     .Types,
                     "E0301",
@@ -1292,6 +1304,9 @@ CheckMatch(
             break
         }
     }
+    if ast.exprs[scrutinee] is .Borrow(mutable, operand: _, op_tok: _, span: _) {
+        all_mut = mutable
+    }
     bind_ref: ?bool = if ref_depth > 0 { some(all_mut) } else { none }
     var eid := -1
     if enum_ty != TyError, out.types.Get(enum_ty) is .Enum(decl_id) {
@@ -1301,6 +1316,7 @@ CheckMatch(
     if eid >= 0 {
         try covered.Resize(out.types.enums[eid].variants_len, false)
     }
+    var invalid_pattern := false
     var has_wildcard := false
     var any_exits := false
     var any_break := false
@@ -1312,29 +1328,27 @@ CheckMatch(
                 out.arm_variant[ai] = -1
             }
             .Variant(enum_tok, variant_tok, has_parens, fields_start, fields_len, span: pspan) {
-                if eid < 0 {
+                esym := res.arm_enum_syms[ai]
+                if eid < 0 || (enum_tok.IsSome() &&
+                    (esym < 0 || res.symbols[esym].kind != .Enum || res.symbols[esym].decl_index != eid)) {
+                    invalid_pattern = true
                     if enum_ty != TyError {
                         try diags.Push(
                             .Types,
                             "E0301",
-                            "variant pattern requires an enum scrutinee",
+                            "pattern enum does not match scrutinee",
                             pspan,
                         )
                     }
                 } else {
-                    if enum_tok.IsSome() {
-                        esym := res.arm_enum_syms[ai]
-                        if esym >= 0 && res.symbols[esym].decl_index != eid {
-                            try diags.Push(
-                                .Types,
-                                "E0301",
-                                "pattern enum does not match scrutinee",
-                                pspan,
-                            )
-                        }
-                    }
                     vname := lex.Text(source, tokens[variant_tok])
-                    if found := out.types.FindEnumVariant(eid, vname) {
+                    if found := try out.types.ResolveVariant(
+                        a,
+                        eid,
+                        vname,
+                        tokens[variant_tok].span,
+                        diags,
+                    ) {
                         out.arm_variant[ai] = found.index
                         covered[found.index] = true
                         if found.info.fields_len == 0 {
@@ -1371,12 +1385,7 @@ CheckMatch(
                             )
                         }
                     } else {
-                        try diags.Push(
-                            .Types,
-                            "E0301",
-                            "unknown enum variant in pattern",
-                            tokens[variant_tok].span,
-                        )
+                        invalid_pattern = true
                     }
                 }
             }
@@ -1397,7 +1406,7 @@ CheckMatch(
         if arm_flow.can_break { any_break = true }
     }
     var missing := false
-    if !has_wildcard {
+    if !has_wildcard && !invalid_pattern {
         if eid >= 0 {
             if arms_len == 0 { missing = true }
             for c in &covered {
@@ -1566,10 +1575,13 @@ CheckField(
             eid := res.symbols[target].decl_index
             out.expr_types[base] = out.enum_types[eid]
             vname := lex.Text(source, tokens[field_tok])
-            found := out.types.FindEnumVariant(eid, vname) else {
-                try diags.Push(.Types, "E0301", "unknown enum variant", tokens[field_tok].span)
-                return TyError
-            }
+            found := try out.types.ResolveVariant(
+                a,
+                eid,
+                vname,
+                tokens[field_tok].span,
+                diags,
+            ) else return TyError
             out.expr_variant[expr_id] = found.index
             if found.info.fields_len > 0 {
                 try diags.Push(
@@ -1644,8 +1656,7 @@ CheckDotVariant(
         return TyError
     }
     vname := lex.Text(source, tokens[variant_tok])
-    found := out.types.FindEnumVariant(eid, vname) else {
-        try diags.Push(.Types, "E0301", "unknown enum variant", tokens[variant_tok].span)
+    found := try out.types.ResolveVariant(a, eid, vname, tokens[variant_tok].span, diags) else {
         return TyError
     }
     out.expr_variant[expr_id] = found.index
@@ -1997,10 +2008,13 @@ CheckCall(
             out.expr_types[base] = ety
             out.expr_types[callee] = ety
             vname := lex.Text(source, tokens[field_tok])
-            found := out.types.FindEnumVariant(eid, vname) else {
-                try diags.Push(.Types, "E0301", "unknown enum variant", tokens[field_tok].span)
-                return TyError
-            }
+            found := try out.types.ResolveVariant(
+                a,
+                eid,
+                vname,
+                tokens[field_tok].span,
+                diags,
+            ) else return TyError
             out.expr_variant[expr_id] = found.index
             if found.info.fields_len == 0 {
                 try diags.Push(
@@ -2274,6 +2288,12 @@ test "definite return E0805, operators, calls, and negative ranges match stage 0
 
 test "struct fields, match exhaustiveness, export kinds, visibility, and E0601 match stage 0" (sys: &System) {
     g9b_cases := [
+        (src: "Foo() {}\nF(): Foo { return 1 }\n", code: "E0301"),
+        (src: "enum E {\n    A\n}\nF(e: E) { match e { e.A {} } }\n", code: "E0301"),
+        (src: "enum E {\n    A\n}\nF(e: E) { match e { E.Unknown {} } }\n", code: "E0203"),
+        (src: "enum E {\n    A\n}\nF(e: E) { match e { .a {} } }\n", code: "E0207"),
+        (src: "Foo() {}\nBar(x: Foo) { _ = x }\n", code: "E0301"),
+        (src: "enum E {\n    A\n}\nF(e: E) { match e { F.A {} } }\n", code: "E0301"),
         (src: "struct Pos {\n    x: i32\n    y: i32\n}\nShort(): Pos { return Pos(x: 1) }\n", code: "E0305"),
         (src: "enum Light {\n    Red\n    Green\n}\nCode(l: Light): int {\n    var n := 0\n    match l {\n        .Red { n = 1 }\n    }\n    return n\n}\n", code: "E0306"),
         (src: "linear struct Token {\n    id: int\n}\nexport struct Holder {\n    t: Token\n}\n", code: "E0410"),
