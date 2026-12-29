@@ -1,7 +1,10 @@
+import src.borrow
 import src.check
 import src.diag
 import src.lex
 import src.load
+import src.lower
+import src.mir
 import src.parse
 import src.resolve
 import std.json
@@ -32,14 +35,25 @@ Check(sys: &System, path: str, json_output: bool): OutOfMemory|WriteError!int {
     var diags := diag.DiagList.New(sys.arena)
 
     ast := try parse.File(sys.arena, &file, tokens[..], mut diags)
-    if diags.HasErrors() { return try ReportFailure(sys, json_output, &file, &diags) }
+    if diags.HasErrors() { return try ReportFailure(sys, json_output, &file, mut diags) }
 
     res := try resolve.File(sys.arena, &file, tokens[..], &ast, mut diags)
-    if diags.HasErrors() { return try ReportFailure(sys, json_output, &file, &diags) }
+    if diags.HasErrors() { return try ReportFailure(sys, json_output, &file, mut diags) }
 
     typed := try check.File(sys.arena, &file, tokens[..], &ast, &res, mut diags)
-    if diags.HasErrors() { return try ReportFailure(sys, json_output, &file, &diags) }
-    _ = typed
+    if diags.HasErrors() { return try ReportFailure(sys, json_output, &file, mut diags) }
+
+    prog := lower.File(sys.arena, &file, tokens[..], &ast, &res, &typed) else e {
+        match e {
+            OutOfMemory { fail OutOfMemory }
+            mir.Invalid(code, block, stmt) {
+                try sys.PrintErr("internal MIR invariant {code} at block {block} stmt {stmt}\n")
+                return 2
+            }
+        }
+    }
+    try borrow.File(sys.arena, &prog, mut diags)
+    if diags.HasErrors() { return try ReportFailure(sys, json_output, &file, mut diags) }
 
     if json_output {
         var out := sys.Stdout()
@@ -52,11 +66,12 @@ ReportFailure(
     sys: &System,
     json_output: bool,
     file: &load.SourceFile,
-    diags: &diag.DiagList,
+    diags: mut diag.DiagList,
 ): WriteError!int {
+    diags.Sort()
     phase := diags.EarliestPhase() else { diag.Phase.Parse }
     if json_output {
-        try PrintJsonReport(sys, file, diags, phase)
+        try PrintJsonReport(sys, file, &diags, phase)
     } else {
         for d in diags.Items() {
             if d.phase != phase { continue }

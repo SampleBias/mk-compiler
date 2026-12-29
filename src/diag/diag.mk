@@ -33,6 +33,7 @@ export plain view struct Diagnostic {
     export code: str
     export message: str
     export span: load.Span
+    seq: int
 }
 
 export view struct DiagList {
@@ -50,7 +51,8 @@ export DiagList.Push(
     message: str into self,
     span: load.Span,
 ): OutOfMemory!void {
-    try self.items.Push(Diagnostic(phase, code, message, span))
+    seq := self.items.Len()
+    try self.items.Push(Diagnostic(phase, code, message, span, seq))
 }
 
 export DiagList.HasErrors(&self): bool {
@@ -65,6 +67,17 @@ export DiagList.Items(&self): []Diagnostic {
     return self.items[..]
 }
 
+/// Orders diagnostics by source span while preserving emission order on equal spans.
+export DiagList.Sort(mut self) {
+    var items := mut self.items[..]
+    items.Sort(fn(a: &Diagnostic, b: &Diagnostic): bool {
+        if a.span.file != b.span.file { return a.span.file < b.span.file }
+        if a.span.start != b.span.start { return a.span.start < b.span.start }
+        if a.span.end != b.span.end { return a.span.end < b.span.end }
+        return a.seq < b.seq
+    })
+}
+
 /// Returns the lowest-ranked phase present in this list, matching stage 0's earliest-phase rule.
 export DiagList.EarliestPhase(&self): ?Phase {
     if self.items.Len() == 0 { return none }
@@ -77,19 +90,23 @@ export DiagList.EarliestPhase(&self): ?Phase {
     return some(best)
 }
 
-test "DiagList collects diagnostics and selects the earliest phase" (sys: &System) {
+test "DiagList collects diagnostics, sorts by span, and selects the earliest phase" (sys: &System) {
     var diags := DiagList.New(sys.arena)
     Assert(!diags.HasErrors())
     Assert(diags.EarliestPhase().IsNone())
-    span := load.Span(file: 0, start: 0, end: 1)
+    late := load.Span(file: 0, start: 20, end: 25)
+    early := load.Span(file: 0, start: 4, end: 8)
     try {
-        diags.Push(.Types, "E0301", "mismatch", span)
-        diags.Push(.Names, "E0201", "unknown", span)
-        diags.Push(.Types, "E0208", "unused", span)
+        diags.Push(.Types, "E0301", "mismatch", late)
+        diags.Push(.Names, "E0201", "unknown", early)
+        diags.Push(.Types, "E0208", "unused", early)
     }
     Assert(diags.HasErrors())
     Assert(diags.Len() == 3)
     Assert(diags.EarliestPhase() is some(.Names))
     Assert(Phase.Names.Name() == "names")
-    Assert(diags.Items()[1].code == "E0201")
+    diags.Sort()
+    Assert(diags.Items()[0].code == "E0201")
+    Assert(diags.Items()[1].code == "E0208")
+    Assert(diags.Items()[2].code == "E0301")
 }
