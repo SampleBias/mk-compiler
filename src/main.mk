@@ -52,7 +52,7 @@ Check(sys: &System, path: str, json_output: bool): OutOfMemory|WriteError!int {
             }
         }
     }
-    try borrow.File(sys.arena, &prog, mut diags)
+    try borrow.File(sys.arena, &ast, &res, &typed, &prog, mut diags)
     if diags.HasErrors() { return try ReportFailure(sys, json_output, &file, mut diags) }
 
     if json_output {

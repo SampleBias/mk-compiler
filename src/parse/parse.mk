@@ -49,9 +49,82 @@ export enum AssignOp {
     Shr
 }
 
+export enum TypeExpr {
+    Named(tok: int, span: load.Span)
+    Ref(mutable: bool, inner: int, span: load.Span)
+}
+
+export struct FieldDecl {
+    export exported: bool
+    export name_tok: int
+    export type_id: int
+    export span: load.Span
+}
+
+export struct StructDecl {
+    export name_tok: int
+    export exported: bool
+    export is_plain: bool
+    export is_view: bool
+    export is_linear: bool
+    export fields_start: int
+    export fields_len: int
+    export span: load.Span
+}
+
+export struct VariantDecl {
+    export name_tok: int
+    export fields_start: int
+    export fields_len: int
+    export has_payload: bool
+    export span: load.Span
+}
+
+export struct EnumDecl {
+    export name_tok: int
+    export exported: bool
+    export is_linear: bool
+    export variants_start: int
+    export variants_len: int
+    export span: load.Span
+}
+
 export struct Param {
     export name_tok: int
-    export type_tok: int
+    export type_id: int
+    export into_start: int
+    export into_len: int
+    export span: load.Span
+}
+
+export struct CallArg {
+    export name_tok: ?int
+    export value: int
+    export span: load.Span
+}
+
+export struct PatField {
+    export field_tok: int
+    export bind_tok: ?int
+    export span: load.Span
+}
+
+export enum Pattern {
+    Wildcard(tok: int, span: load.Span)
+    Variant(
+        enum_tok: ?int,
+        variant_tok: int,
+        has_parens: bool,
+        fields_start: int,
+        fields_len: int,
+        span: load.Span,
+    )
+}
+
+export struct MatchArm {
+    export pattern: Pattern
+    export body_start: int
+    export body_len: int
     export span: load.Span
 }
 
@@ -61,17 +134,35 @@ export enum Expr {
     Boolean(tok: int, value: bool, span: load.Span)
     Group(inner: int, span: load.Span)
     Unary(op: UnaryOp, op_tok: int, operand: int, span: load.Span)
+    Deref(operand: int, op_tok: int, span: load.Span)
+    Borrow(mutable: bool, operand: int, op_tok: int, span: load.Span)
+    Field(base: int, field_tok: int, span: load.Span)
+    DotVariant(
+        variant_tok: int,
+        has_parens: bool,
+        args_start: int,
+        args_len: int,
+        span: load.Span,
+    )
     Binary(op: BinaryOp, op_tok: int, lhs: int, rhs: int, span: load.Span)
     Call(callee: int, args_start: int, args_len: int, span: load.Span)
 }
 
 export enum Stmt {
-    Bind(name_tok: int, type_tok: ?int, init: ?int, mutable: bool, span: load.Span)
-    Assign(target_tok: int, op: AssignOp, value: int, span: load.Span)
+    Bind(name_tok: int, type_id: ?int, init: ?int, mutable: bool, span: load.Span)
+    Destruct(
+        type_tok: int,
+        fields_start: int,
+        fields_len: int,
+        value: int,
+        span: load.Span,
+    )
+    Assign(target: int, op: AssignOp, value: int, span: load.Span)
     Discard(value: int, span: load.Span)
     ExprStmt(expr: int, span: load.Span)
     If(cond: int, then_start: int, then_len: int, else_start: int, else_len: int, span: load.Span)
     Loop(cond: ?int, body_start: int, body_len: int, span: load.Span)
+    Match(keyword_tok: int, scrutinee: int, arms_start: int, arms_len: int, span: load.Span)
     Block(stmts_start: int, stmts_len: int, span: load.Span)
     Break(keyword_tok: int, span: load.Span)
     Continue(keyword_tok: int, span: load.Span)
@@ -83,7 +174,9 @@ export struct Function {
     export exported: bool
     export params_start: int
     export params_len: int
-    export result_tok: ?int
+    export result_type: ?int
+    export from_start: int
+    export from_len: int
     export stmts_start: int
     export stmts_len: int
     export close_brace_tok: int
@@ -91,12 +184,20 @@ export struct Function {
 }
 
 export view struct Ast {
+    export structs: List[StructDecl]
+    export enums: List[EnumDecl]
+    export field_decls: List[FieldDecl]
+    export variants: List[VariantDecl]
+    export type_exprs: List[TypeExpr]
     export functions: List[Function]
     export params: List[Param]
+    export clause_toks: List[int]
     export stmts: List[Stmt]
     export stmt_lists: List[int]
     export exprs: List[Expr]
-    export expr_lists: List[int]
+    export call_args: List[CallArg]
+    export pat_fields: List[PatField]
+    export match_arms: List[MatchArm]
 }
 
 export Ast.FuncParams(&self, f: &Function): []Param from self {
@@ -107,8 +208,15 @@ export Ast.StmtSlice(&self, start: int, len: int): []int from self {
     return self.stmt_lists[start..start + len]
 }
 
-export Ast.ExprSlice(&self, start: int, len: int): []int from self {
-    return self.expr_lists[start..start + len]
+export Ast.CallArgSlice(&self, start: int, len: int): []CallArg from self {
+    return self.call_args[start..start + len]
+}
+
+export Ast.TypeSpan(&self, id: int): load.Span {
+    return match self.type_exprs[id] {
+        .Named(tok: _, span) { span }
+        .Ref(mutable: _, inner: _, span) { span }
+    }
 }
 
 export Ast.ExprSpan(&self, id: int): load.Span {
@@ -118,6 +226,10 @@ export Ast.ExprSpan(&self, id: int): load.Span {
         .Boolean(tok: _, value: _, span) { span }
         .Group(inner: _, span) { span }
         .Unary(op: _, op_tok: _, operand: _, span) { span }
+        .Deref(operand: _, op_tok: _, span) { span }
+        .Borrow(mutable: _, operand: _, op_tok: _, span) { span }
+        .Field(base: _, field_tok: _, span) { span }
+        .DotVariant(variant_tok: _, has_parens: _, args_start: _, args_len: _, span) { span }
         .Binary(op: _, op_tok: _, lhs: _, rhs: _, span) { span }
         .Call(callee: _, args_start: _, args_len: _, span) { span }
     }
@@ -138,7 +250,7 @@ const PrecCompare = 4
 const PrecAdd = 5
 const PrecMul = 6
 
-/// Parses functions, scalar expressions, and control flow into arena-indexed AST pools.
+/// Parses structs, enums, functions, expressions, places, and control flow into arena AST pools.
 export File(
     a: &Arena,
     file: &load.SourceFile,
@@ -146,12 +258,20 @@ export File(
     diags: mut diag.DiagList,
 ): OutOfMemory!Ast from a {
     var ast := Ast(
+        structs: List[StructDecl].New(a),
+        enums: List[EnumDecl].New(a),
+        field_decls: List[FieldDecl].New(a),
+        variants: List[VariantDecl].New(a),
+        type_exprs: List[TypeExpr].New(a),
         functions: List[Function].New(a),
         params: List[Param].New(a),
+        clause_toks: List[int].New(a),
         stmts: List[Stmt].New(a),
         stmt_lists: List[int].New(a),
         exprs: List[Expr].New(a),
-        expr_lists: List[int].New(a),
+        call_args: List[CallArg].New(a),
+        pat_fields: List[PatField].New(a),
+        match_arms: List[MatchArm].New(a),
     )
     var p := Parser(source: file.text, tokens, at: 0, loop_depth: 0)
     p.FileLoop(a, mut ast, diags) else e {
@@ -172,7 +292,7 @@ Parser.FileLoop(
     self.SkipTrivia()
     for self.Kind() != .Eof {
         if self.Take(.Term) { continue }
-        try self.FunctionDecl(a, ast, diags)
+        try self.TopItem(a, ast, diags)
         if self.Kind() != .Eof && !self.Take(.Term) {
             try self.Record(diags, "E0101", "invalid syntax", self.at)
             fail Stop
@@ -180,7 +300,7 @@ Parser.FileLoop(
     }
 }
 
-Parser.FunctionDecl(
+Parser.TopItem(
     mut self,
     a: &Arena,
     ast: mut Ast,
@@ -188,6 +308,237 @@ Parser.FunctionDecl(
 ): Stop|OutOfMemory!void {
     start_span := self.tokens[self.at].span
     exported := self.Take(.KwExport)
+
+    if self.Kind() == .KwMut && self.NextKind() == .KwView {
+        try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
+        fail Stop
+    }
+
+    var is_plain := false
+    if self.Kind() == .Ident && self.TokText(self.at) == "plain" && self.NextKind() == .KwView {
+        is_plain = true
+        self.Advance()
+    }
+    var is_view := false
+    var is_linear := false
+    if self.Take(.KwView) {
+        is_view = true
+    } else if self.Take(.KwLinear) {
+        is_linear = true
+    }
+
+    if self.Kind() == .KwStruct {
+        try self.StructItem(ast, start_span, exported, is_plain, is_view, is_linear, diags)
+        return
+    }
+    if self.Kind() == .KwEnum {
+        if is_plain || is_view {
+            try self.Record(diags, "E0101", "invalid enum modifier", self.at)
+            fail Stop
+        }
+        try self.EnumItem(ast, start_span, exported, is_linear, diags)
+        return
+    }
+    if is_plain || is_view || is_linear {
+        try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
+        fail Stop
+    }
+    try self.FunctionDecl(a, ast, start_span, exported, diags)
+}
+
+Parser.StructItem(
+    mut self,
+    ast: mut Ast,
+    start_span: load.Span,
+    exported: bool,
+    is_plain: bool,
+    is_view: bool,
+    is_linear: bool,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!void {
+    self.Advance()
+    name_tok := try self.Name(diags)
+    if self.Kind() == .LBracket {
+        try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
+        fail Stop
+    }
+    try self.Expect(diags, .LBrace)
+    fields_start := ast.field_decls.Len()
+    var close_tok := self.at
+    for {
+        if self.Take(.Term) { continue }
+        if self.Kind() == .RBrace {
+            close_tok = self.at
+            self.Advance()
+            break
+        }
+        f_start := self.tokens[self.at].span
+        f_exp := self.Take(.KwExport)
+        f_name := try self.Name(diags)
+        try self.Expect(diags, .Colon)
+        f_type := try self.TypeDecl(ast, diags)
+        f_span := JoinSpan(f_start, ast.TypeSpan(f_type))
+        try ast.field_decls.Push(FieldDecl(
+            exported: f_exp,
+            name_tok: f_name,
+            type_id: f_type,
+            span: f_span,
+        ))
+        if self.Kind() != .RBrace {
+            try self.Expect(diags, .Term)
+        }
+    }
+    fields_len := ast.field_decls.Len() - fields_start
+    try ast.structs.Push(StructDecl(
+        name_tok,
+        exported,
+        is_plain,
+        is_view,
+        is_linear,
+        fields_start,
+        fields_len,
+        span: JoinSpan(start_span, self.tokens[close_tok].span),
+    ))
+}
+
+Parser.EnumItem(
+    mut self,
+    ast: mut Ast,
+    start_span: load.Span,
+    exported: bool,
+    is_linear: bool,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!void {
+    self.Advance()
+    name_tok := try self.Name(diags)
+    if self.Kind() == .LBracket {
+        try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
+        fail Stop
+    }
+    try self.Expect(diags, .LBrace)
+    variants_start := ast.variants.Len()
+    var close_tok := self.at
+    for {
+        if self.Take(.Term) { continue }
+        if self.Kind() == .RBrace {
+            close_tok = self.at
+            self.Advance()
+            break
+        }
+        v_name := try self.Name(diags)
+        v_start := self.tokens[v_name].span
+        var v_end := v_start
+        v_fields_start := ast.field_decls.Len()
+        var has_payload := false
+        if self.Take(.LParen) {
+            if self.Kind() == .RParen {
+                try self.Record(
+                    diags,
+                    "E0101",
+                    "a variant with no fields has no parentheses",
+                    self.at,
+                )
+                fail Stop
+            }
+            has_payload = true
+            for self.Kind() != .RParen {
+                f_name := try self.Name(diags)
+                try self.Expect(diags, .Colon)
+                f_type := try self.TypeDecl(ast, diags)
+                f_span := JoinSpan(self.tokens[f_name].span, ast.TypeSpan(f_type))
+                try ast.field_decls.Push(FieldDecl(
+                    exported: false,
+                    name_tok: f_name,
+                    type_id: f_type,
+                    span: f_span,
+                ))
+                if !self.Take(.Comma) { break }
+            }
+            v_end = self.tokens[self.at].span
+            try self.Expect(diags, .RParen)
+        }
+        v_fields_len := ast.field_decls.Len() - v_fields_start
+        try ast.variants.Push(VariantDecl(
+            name_tok: v_name,
+            fields_start: v_fields_start,
+            fields_len: v_fields_len,
+            has_payload,
+            span: JoinSpan(v_start, v_end),
+        ))
+        if self.Kind() != .RBrace {
+            try self.Expect(diags, .Term)
+        }
+    }
+    variants_len := ast.variants.Len() - variants_start
+    try ast.enums.Push(EnumDecl(
+        name_tok,
+        exported,
+        is_linear,
+        variants_start,
+        variants_len,
+        span: JoinSpan(start_span, self.tokens[close_tok].span),
+    ))
+}
+
+Parser.TypeDecl(mut self, ast: mut Ast, diags: mut diag.DiagList): Stop|OutOfMemory!int {
+    start_span := self.tokens[self.at].span
+    if self.Take(.AmpAmp) {
+        // `&&T` lexes as one `&&` token; split it into two nested shared refs.
+        inner := try self.TypeDecl(ast, diags)
+        inner_span := ast.TypeSpan(inner)
+        mid := try PushType(ast, .Ref(
+            mutable: false,
+            inner,
+            span: JoinSpan(start_span, inner_span),
+        ))
+        return try PushType(ast, .Ref(
+            mutable: false,
+            inner: mid,
+            span: JoinSpan(start_span, inner_span),
+        ))
+    }
+    if self.Take(.Amp) {
+        if self.Kind() == .KwMut {
+            mut_span := self.tokens[self.at].span
+            try diags.Push(
+                .Parse,
+                "E1212",
+                "write `mut T`, not `&mut T`",
+                JoinSpan(start_span, mut_span),
+            )
+            fail Stop
+        }
+        inner := try self.TypeDecl(ast, diags)
+        return try PushType(ast, .Ref(
+            mutable: false,
+            inner,
+            span: JoinSpan(start_span, ast.TypeSpan(inner)),
+        ))
+    }
+    if self.Take(.KwMut) {
+        inner := try self.TypeDecl(ast, diags)
+        return try PushType(ast, .Ref(
+            mutable: true,
+            inner,
+            span: JoinSpan(start_span, ast.TypeSpan(inner)),
+        ))
+    }
+    tok := try self.Name(diags)
+    if self.Kind() == .LBracket || self.Kind() == .Dot {
+        try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
+        fail Stop
+    }
+    return try PushType(ast, .Named(tok, span: self.tokens[tok].span))
+}
+
+Parser.FunctionDecl(
+    mut self,
+    a: &Arena,
+    ast: mut Ast,
+    start_span: load.Span,
+    exported: bool,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!void {
     kind := self.Kind()
     if (kind == .KwFn || kind == .Ident) && self.NextKind() == .Ident {
         match self.TokText(self.at) {
@@ -226,26 +577,69 @@ Parser.FunctionDecl(
         }
     }
     name_tok := try self.Name(diags)
+    if self.Kind() == .LBracket || self.Kind() == .Dot {
+        try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
+        fail Stop
+    }
     try self.Expect(diags, .LParen)
     params_start := ast.params.Len()
     for self.Kind() != .RParen {
         param_tok := try self.Name(diags)
         if self.TokText(param_tok) == "self" {
-            try self.Record(diags, "unsupported", "outside the G9a parse slice", param_tok)
+            try self.Record(diags, "unsupported", "outside the G9b parse slice", param_tok)
             fail Stop
         }
         try self.Expect(diags, .Colon)
-        type_tok := try self.Name(diags)
-        param_span := JoinSpan(self.tokens[param_tok].span, self.tokens[type_tok].span)
-        try ast.params.Push(Param(name_tok: param_tok, type_tok, span: param_span))
+        type_id := try self.TypeDecl(ast, diags)
+        var end_span := ast.TypeSpan(type_id)
+        into_start := ast.clause_toks.Len()
+        if self.Kind() == .Ident && self.TokText(self.at) == "into" {
+            self.Advance()
+            for {
+                target_tok := try self.Name(diags)
+                if self.Kind() == .Dot {
+                    try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
+                    fail Stop
+                }
+                end_span = self.tokens[target_tok].span
+                try ast.clause_toks.Push(target_tok)
+                if self.Kind() == .Comma && self.PeekKind(1) == .Ident && self.PeekKind(2) != .Colon {
+                    self.Advance()
+                } else {
+                    break
+                }
+            }
+        }
+        into_len := ast.clause_toks.Len() - into_start
+        param_span := JoinSpan(self.tokens[param_tok].span, end_span)
+        try ast.params.Push(Param(
+            name_tok: param_tok,
+            type_id,
+            into_start,
+            into_len,
+            span: param_span,
+        ))
         if !self.Take(.Comma) { break }
     }
     try self.Expect(diags, .RParen)
     params_len := ast.params.Len() - params_start
 
-    var result_tok: ?int = none
+    var result_type: ?int = none
+    from_start := ast.clause_toks.Len()
     if self.Take(.Colon) {
-        result_tok = some(try self.Name(diags))
+        result_type = some(try self.TypeDecl(ast, diags))
+        if self.Kind() == .Ident && self.TokText(self.at) == "from" {
+            self.Advance()
+            for {
+                src_tok := try self.Name(diags)
+                if self.Kind() == .Dot {
+                    try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
+                    fail Stop
+                }
+                try ast.clause_toks.Push(src_tok)
+                if !self.Take(.Comma) { break }
+            }
+        }
     } else if self.Kind() == .Arrow {
         try self.Record(diags, "E1211", "introduce the result type with :", self.at)
         fail Stop
@@ -253,6 +647,7 @@ Parser.FunctionDecl(
         try self.Record(diags, "E0101", "invalid syntax", self.at)
         fail Stop
     }
+    from_len := ast.clause_toks.Len() - from_start
 
     body := try self.BlockBody(a, ast, diags)
     try ast.functions.Push(Function(
@@ -260,7 +655,9 @@ Parser.FunctionDecl(
         exported,
         params_start,
         params_len,
-        result_tok,
+        result_type,
+        from_start,
+        from_len,
         stmts_start: body.start,
         stmts_len: body.len,
         close_brace_tok: body.close_tok,
@@ -293,6 +690,27 @@ Parser.BlockBody(
     start := ast.stmt_lists.Len()
     try ast.stmt_lists.Extend(ids[..])
     return (start, len: ids.Len(), close_tok)
+}
+
+Parser.IsDestructStart(&self): bool {
+    if self.Kind() != .Ident || self.NextKind() != .LParen { return false }
+    var pos := self.at
+    pos = self.StepNonTrivia(pos)
+    var depth := 0
+    for {
+        k := self.tokens[pos].kind
+        if k == .Eof { return false }
+        if k == .LParen {
+            depth += 1
+        } else if k == .RParen {
+            depth -= 1
+            if depth == 0 {
+                after := self.StepNonTrivia(pos)
+                return self.tokens[after].kind == .ColonEq
+            }
+        }
+        pos = self.StepNonTrivia(pos)
+    }
 }
 
 Parser.StatementDecl(
@@ -333,6 +751,7 @@ Parser.StatementDecl(
     }
     if kind == .KwIf { return try self.IfStmt(a, ast, diags) }
     if kind == .KwFor { return try self.LoopStmt(a, ast, diags) }
+    if kind == .KwMatch { return try self.MatchStmt(a, ast, diags) }
     if kind == .LBrace {
         start_span := self.tokens[self.at].span
         body := try self.BlockBody(a, ast, diags)
@@ -360,17 +779,187 @@ Parser.StatementDecl(
             fail Stop
         }
         if next == .ColonEq || next == .Colon { return try self.BindStmt(a, ast, false, diags) }
-        if op := AssignOpOf(next) {
-            target_tok := self.at
+        if self.IsDestructStart() { return try self.DestructStmt(a, ast, diags) }
+    }
+
+    lhs := try self.ExprDecl(a, ast, diags)
+    if op := AssignOpOf(self.Kind()) {
+        self.Advance()
+        val := try self.ExprDecl(a, ast, diags)
+        span := JoinSpan(ast.ExprSpan(lhs), ast.ExprSpan(val))
+        return try PushStmt(ast, .Assign(target: lhs, op, value: val, span))
+    }
+    return try PushStmt(ast, .ExprStmt(expr: lhs, span: ast.ExprSpan(lhs)))
+}
+
+Parser.DestructStmt(
+    mut self,
+    a: &Arena,
+    ast: mut Ast,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!int {
+    type_tok := try self.Name(diags)
+    pf := try self.PatFieldList(a, ast, diags)
+    try self.Expect(diags, .ColonEq)
+    val := try self.ExprDecl(a, ast, diags)
+    span := JoinSpan(self.tokens[type_tok].span, ast.ExprSpan(val))
+    return try PushStmt(ast, .Destruct(
+        type_tok,
+        fields_start: pf.start,
+        fields_len: pf.len,
+        value: val,
+        span,
+    ))
+}
+
+Parser.PatFieldList(
+    mut self,
+    a: &Arena,
+    ast: mut Ast,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!(start: int, len: int, close_tok: int) {
+    try self.Expect(diags, .LParen)
+    var items := List[PatField].New(a)
+    for self.Kind() != .RParen {
+        if self.Kind() == .DotDot {
+            try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
+            fail Stop
+        }
+        f_tok := try self.Name(diags)
+        var bind_tok: ?int = some(f_tok)
+        var end_span := self.tokens[f_tok].span
+        if self.Take(.Colon) {
+            if self.Kind() == .Underscore {
+                end_span = self.tokens[self.at].span
+                self.Advance()
+                bind_tok = none
+            } else {
+                bt := try self.Name(diags)
+                end_span = self.tokens[bt].span
+                bind_tok = some(bt)
+            }
+        }
+        try items.Push(PatField(
+            field_tok: f_tok,
+            bind_tok,
+            span: JoinSpan(self.tokens[f_tok].span, end_span),
+        ))
+        if !self.Take(.Comma) { break }
+    }
+    close_tok := self.at
+    try self.Expect(diags, .RParen)
+    start := ast.pat_fields.Len()
+    try ast.pat_fields.Extend(items[..])
+    return (start, len: items.Len(), close_tok)
+}
+
+Parser.MatchStmt(
+    mut self,
+    a: &Arena,
+    ast: mut Ast,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!int {
+    keyword_tok := self.at
+    start_span := self.tokens[keyword_tok].span
+    self.Advance()
+    scrutinee := try self.ExprDecl(a, ast, diags)
+    if self.Kind() == .Comma {
+        try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
+        fail Stop
+    }
+    try self.Expect(diags, .LBrace)
+    var arms := List[MatchArm].New(a)
+    var close_tok := self.at
+    for {
+        if self.Take(.Term) { continue }
+        if self.Kind() == .RBrace {
+            close_tok = self.at
             self.Advance()
-            self.Advance()
-            val := try self.ExprDecl(a, ast, diags)
-            span := JoinSpan(self.tokens[target_tok].span, ast.ExprSpan(val))
-            return try PushStmt(ast, .Assign(target_tok, op, value: val, span))
+            break
+        }
+        pat := try self.PatternDecl(a, ast, diags)
+        body := try self.BlockBody(a, ast, diags)
+        arm_span := JoinSpan(PatternSpan(pat), self.tokens[body.close_tok].span)
+        try arms.Push(MatchArm(
+            pattern: pat,
+            body_start: body.start,
+            body_len: body.len,
+            span: arm_span,
+        ))
+        if self.Kind() != .RBrace {
+            try self.Expect(diags, .Term)
         }
     }
-    expr_id := try self.ExprDecl(a, ast, diags)
-    return try PushStmt(ast, .ExprStmt(expr: expr_id, span: ast.ExprSpan(expr_id)))
+    arms_start := ast.match_arms.Len()
+    try ast.match_arms.Extend(arms[..])
+    return try PushStmt(ast, .Match(
+        keyword_tok,
+        scrutinee,
+        arms_start,
+        arms_len: arms.Len(),
+        span: JoinSpan(start_span, self.tokens[close_tok].span),
+    ))
+}
+
+Parser.PatternDecl(
+    mut self,
+    a: &Arena,
+    ast: mut Ast,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!Pattern {
+    if self.Kind() == .Underscore {
+        tok := self.at
+        self.Advance()
+        return .Wildcard(tok, span: self.tokens[tok].span)
+    }
+    start_span := self.tokens[self.at].span
+    var enum_tok: ?int = none
+    var variant_tok := 0
+    if self.Take(.Dot) {
+        variant_tok = try self.Name(diags)
+    } else if self.Kind() == .Ident && self.NextKind() == .Dot {
+        et := self.at
+        self.Advance()
+        self.Advance()
+        enum_tok = some(et)
+        variant_tok = try self.Name(diags)
+    } else {
+        try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
+        fail Stop
+    }
+    var has_parens := false
+    var fields_start := 0
+    var fields_len := 0
+    var end_span := self.tokens[variant_tok].span
+    if self.Kind() == .LParen {
+        has_parens = true
+        pf := try self.PatFieldList(a, ast, diags)
+        fields_start = pf.start
+        fields_len = pf.len
+        end_span = self.tokens[pf.close_tok].span
+    }
+    return .Variant(
+        enum_tok,
+        variant_tok,
+        has_parens,
+        fields_start,
+        fields_len,
+        span: JoinSpan(start_span, end_span),
+    )
+}
+
+PatternSpan(pat: Pattern): load.Span {
+    return match pat {
+        .Wildcard(tok: _, span) { span }
+        .Variant(
+            enum_tok: _,
+            variant_tok: _,
+            has_parens: _,
+            fields_start: _,
+            fields_len: _,
+            span,
+        ) { span }
+    }
 }
 
 Parser.BindStmt(
@@ -388,20 +977,20 @@ Parser.BindStmt(
     if self.Take(.ColonEq) {
         init := try self.ExprDecl(a, ast, diags)
         span := JoinSpan(start_span, ast.ExprSpan(init))
-        return try PushStmt(ast, .Bind(name_tok, type_tok: none, init: some(init), mutable, span))
+        return try PushStmt(ast, .Bind(name_tok, type_id: none, init: some(init), mutable, span))
     }
     try self.Expect(diags, .Colon)
-    type_tok := try self.Name(diags)
+    type_id := try self.TypeDecl(ast, diags)
     if self.Take(.Eq) {
         init := try self.ExprDecl(a, ast, diags)
         span := JoinSpan(start_span, ast.ExprSpan(init))
         return try PushStmt(
             ast,
-            .Bind(name_tok, type_tok: some(type_tok), init: some(init), mutable, span),
+            .Bind(name_tok, type_id: some(type_id), init: some(init), mutable, span),
         )
     }
-    span := JoinSpan(start_span, self.tokens[type_tok].span)
-    return try PushStmt(ast, .Bind(name_tok, type_tok: some(type_tok), init: none, mutable, span))
+    span := JoinSpan(start_span, ast.TypeSpan(type_id))
+    return try PushStmt(ast, .Bind(name_tok, type_id: some(type_id), init: none, mutable, span))
 }
 
 Parser.IfStmt(
@@ -413,7 +1002,7 @@ Parser.IfStmt(
     start_span := self.tokens[self.at].span
     self.Advance()
     if self.Kind() == .Ident && self.NextKind() == .ColonEq {
-        try self.Record(diags, "unsupported", "outside the G9a parse slice", self.at)
+        try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
         fail Stop
     }
     cond := try self.ExprDecl(a, ast, diags)
@@ -464,8 +1053,8 @@ Parser.LoopStmt(
     self.Advance()
     var cond: ?int = none
     if self.Kind() != .LBrace {
-        if self.Kind() == .Ident && self.NextKind() == .KwIn {
-            try self.Record(diags, "unsupported", "outside the G9a parse slice", self.at)
+        if self.Kind() == .Ident && (self.NextKind() == .KwIn || self.NextKind() == .Comma) {
+            try self.Record(diags, "unsupported", "outside the G9b parse slice", self.at)
             fail Stop
         }
         cond = some(try self.ExprDecl(a, ast, diags))
@@ -507,6 +1096,16 @@ Parser.BinaryExpr(
         op_tok := self.at
         op := BinaryOpOf(self.Kind()) else break
         self.Advance()
+        if op == .Mul && self.Kind() == .Star &&
+            self.tokens[op_tok].span.end == self.tokens[self.at].span.start {
+            try diags.Push(
+                .Parse,
+                "E0101",
+                "Mk has no power operator",
+                JoinSpan(self.tokens[op_tok].span, self.tokens[self.at].span),
+            )
+            fail Stop
+        }
         rhs := try self.BinaryExpr(a, ast, prec + 1, diags)
         span := JoinSpan(ast.ExprSpan(lhs), ast.ExprSpan(rhs))
         lhs = try PushExpr(ast, .Binary(op, op_tok, lhs, rhs, span))
@@ -537,6 +1136,28 @@ Parser.UnaryExpr(
         span := JoinSpan(self.tokens[op_tok].span, ast.ExprSpan(operand))
         return try PushExpr(ast, .Unary(op, op_tok, operand, span))
     }
+    if op_kind == .Star {
+        self.Advance()
+        operand := try self.UnaryExpr(a, ast, diags)
+        span := JoinSpan(self.tokens[op_tok].span, ast.ExprSpan(operand))
+        return try PushExpr(ast, .Deref(operand, op_tok, span))
+    }
+    if op_kind == .Amp || op_kind == .KwMut {
+        mutable := op_kind == .KwMut
+        self.Advance()
+        if !mutable && self.Kind() == .KwMut {
+            try diags.Push(
+                .Parse,
+                "E1212",
+                "write `mut x`, not `&mut x`",
+                JoinSpan(self.tokens[op_tok].span, self.tokens[self.at].span),
+            )
+            fail Stop
+        }
+        operand := try self.UnaryExpr(a, ast, diags)
+        span := JoinSpan(self.tokens[op_tok].span, ast.ExprSpan(operand))
+        return try PushExpr(ast, .Borrow(mutable, operand, op_tok, span))
+    }
     return try self.PostfixExpr(a, ast, diags)
 }
 
@@ -547,22 +1168,57 @@ Parser.PostfixExpr(
     diags: mut diag.DiagList,
 ): Stop|OutOfMemory!int {
     var expr := try self.PrimaryExpr(a, ast, diags)
-    for self.Kind() == .LParen {
-        self.Advance()
-        var args := List[int].New(a)
-        for self.Kind() != .RParen {
-            arg := try self.ExprDecl(a, ast, diags)
-            try args.Push(arg)
-            if !self.Take(.Comma) { break }
+    for {
+        if self.Kind() == .LParen {
+            args := try self.CallArgList(a, ast, diags)
+            span := JoinSpan(ast.ExprSpan(expr), self.tokens[args.close_tok].span)
+            expr = try PushExpr(ast, .Call(
+                callee: expr,
+                args_start: args.start,
+                args_len: args.len,
+                span,
+            ))
+        } else if self.Take(.Dot) {
+            field_tok := try self.Name(diags)
+            span := JoinSpan(ast.ExprSpan(expr), self.tokens[field_tok].span)
+            expr = try PushExpr(ast, .Field(base: expr, field_tok, span))
+        } else {
+            break
         }
-        close_tok := self.at
-        try self.Expect(diags, .RParen)
-        args_start := ast.expr_lists.Len()
-        try ast.expr_lists.Extend(args[..])
-        span := JoinSpan(ast.ExprSpan(expr), self.tokens[close_tok].span)
-        expr = try PushExpr(ast, .Call(callee: expr, args_start, args_len: args.Len(), span))
     }
     return expr
+}
+
+Parser.CallArgList(
+    mut self,
+    a: &Arena,
+    ast: mut Ast,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!(start: int, len: int, close_tok: int) {
+    try self.Expect(diags, .LParen)
+    var args := List[CallArg].New(a)
+    for self.Kind() != .RParen {
+        var name_tok: ?int = none
+        var arg_start := self.tokens[self.at].span
+        if self.Kind() == .Ident && self.NextKind() == .Colon {
+            nt := self.at
+            self.Advance()
+            self.Advance()
+            name_tok = some(nt)
+        }
+        val := try self.ExprDecl(a, ast, diags)
+        try args.Push(CallArg(
+            name_tok,
+            value: val,
+            span: JoinSpan(arg_start, ast.ExprSpan(val)),
+        ))
+        if !self.Take(.Comma) { break }
+    }
+    close_tok := self.at
+    try self.Expect(diags, .RParen)
+    start := ast.call_args.Len()
+    try ast.call_args.Extend(args[..])
+    return (start, len: args.Len(), close_tok)
 }
 
 Parser.PrimaryExpr(
@@ -573,13 +1229,35 @@ Parser.PrimaryExpr(
 ): Stop|OutOfMemory!int {
     index := self.at
     tok := self.tokens[index]
+    if tok.kind == .Dot {
+        self.Advance()
+        variant_tok := try self.Name(diags)
+        var has_parens := false
+        var args_start := 0
+        var args_len := 0
+        var end_span := self.tokens[variant_tok].span
+        if self.Kind() == .LParen {
+            has_parens = true
+            args := try self.CallArgList(a, ast, diags)
+            args_start = args.start
+            args_len = args.len
+            end_span = self.tokens[args.close_tok].span
+        }
+        return try PushExpr(ast, .DotVariant(
+            variant_tok,
+            has_parens,
+            args_start,
+            args_len,
+            span: JoinSpan(tok.span, end_span),
+        ))
+    }
     if tok.kind == .LParen {
         // Mk 0.16 parses `()`, `(x)`, `(a: 1)`, and `(a, b)` as record literals,
-        // which are outside G9a.
+        // which are outside G9b.
         k1 := self.PeekKind(1)
         k2 := self.PeekKind(2)
         if k1 == .RParen || (k1 == .Ident && (k2 == .RParen || k2 == .Colon || k2 == .Comma)) {
-            try self.Record(diags, "unsupported", "outside the G9a parse slice", index)
+            try self.Record(diags, "unsupported", "outside the G9b parse slice", index)
             fail Stop
         }
         self.Advance()
@@ -633,10 +1311,10 @@ Parser.Expect(mut self, diags: mut diag.DiagList, kind: lex.Kind): Stop|OutOfMem
             if self.TokText(self.at) == "@" {
                 (code: "E0101", message: "invalid syntax")
             } else {
-                (code: "unsupported", message: "outside the G9a parse slice")
+                (code: "unsupported", message: "outside the G9b parse slice")
             }
         }
-        _ { (code: "unsupported", message: "outside the G9a parse slice") }
+        _ { (code: "unsupported", message: "outside the G9b parse slice") }
     }
     try self.Record(diags, detail.code, detail.message, self.at)
     fail Stop
@@ -660,6 +1338,17 @@ Parser.Kind(&self): lex.Kind {
     return self.tokens[self.at].kind
 }
 
+Parser.StepNonTrivia(&self, pos: int): int {
+    var next := pos
+    if self.tokens[next].kind != .Eof {
+        next += 1
+        for self.tokens[next].kind.IsTrivia() {
+            next += 1
+        }
+    }
+    return next
+}
+
 Parser.NextKind(&self): lex.Kind {
     return self.PeekKind(1)
 }
@@ -667,11 +1356,7 @@ Parser.NextKind(&self): lex.Kind {
 Parser.PeekKind(&self, offset: int): lex.Kind {
     var pos := self.at
     for _ in 0..offset {
-        if self.tokens[pos].kind == .Eof { break }
-        pos += 1
-        for self.tokens[pos].kind.IsTrivia() {
-            pos += 1
-        }
+        pos = self.StepNonTrivia(pos)
     }
     return self.tokens[pos].kind
 }
@@ -684,8 +1369,7 @@ Parser.Take(mut self, kind: lex.Kind): bool {
 
 Parser.Advance(mut self) {
     if self.Kind() != .Eof {
-        self.at += 1
-        self.SkipTrivia()
+        self.at = self.StepNonTrivia(self.at)
     }
 }
 
@@ -693,6 +1377,12 @@ Parser.SkipTrivia(mut self) {
     for self.Kind().IsTrivia() {
         self.at += 1
     }
+}
+
+PushType(ast: mut Ast, ty: TypeExpr): OutOfMemory!int {
+    id := ast.type_exprs.Len()
+    try ast.type_exprs.Push(ty)
+    return id
 }
 
 PushExpr(ast: mut Ast, expr: Expr): OutOfMemory!int {
@@ -846,17 +1536,21 @@ test "function nodes refer to the original tokens" (sys: &System) {
     first := &ast.functions[0]
     Assert(first.exported)
     Assert(file.Slice(tokens[first.name_tok].span) == "Answer")
-    Assert(file.Slice(tokens[first.result_tok else { 0 }].span) == "int")
+    if rt := first.result_type {
+        Assert(file.Slice(ast.TypeSpan(rt)) == "int")
+    } else {
+        Assert(false)
+    }
     params := ast.FuncParams(first)
     Assert(params.Len() == 1)
     Assert(file.Slice(tokens[params[0].name_tok].span) == "n")
-    Assert(file.Slice(tokens[params[0].type_tok].span) == "int")
+    Assert(file.Slice(ast.TypeSpan(params[0].type_id)) == "int")
     stmts := ast.StmtSlice(first.stmts_start, first.stmts_len)
     Assert(stmts.Len() == 2)
     match ast.stmts[stmts[0]] {
-        .Bind(name_tok, type_tok, init, mutable, span: _) {
+        .Bind(name_tok, type_id, init, mutable, span: _) {
             Assert(file.Slice(tokens[name_tok].span) == "value")
-            Assert(type_tok.IsNone())
+            Assert(type_id.IsNone())
             if expr_id := init {
                 Assert(ast.exprs[expr_id] is .Integer(tok: _, value: 255, span: _))
                 Assert(file.Slice(ast.ExprSpan(expr_id)) == "0x_ff")
@@ -877,11 +1571,44 @@ test "function nodes refer to the original tokens" (sys: &System) {
     second := &ast.functions[1]
     Assert(!second.exported)
     Assert(file.Slice(tokens[second.name_tok].span) == "Empty")
-    Assert(second.result_tok.IsNone())
+    Assert(second.result_type.IsNone())
     Assert(ast.FuncParams(second).Len() == 0)
     second_stmts := ast.StmtSlice(second.stmts_start, second.stmts_len)
     Assert(second_stmts.Len() == 1)
     Assert(ast.stmts[second_stmts[0]] is .Return(keyword_tok: _, value: none, span: _))
+}
+
+test "structs, enums, references, flow clauses, destructuring, and match parse cleanly" (sys: &System) {
+    src := "export linear struct Handle {\n    id: i32\n}\nexport plain view struct Span {\n    export s: int\n}\nenum Shape {\n    Dot\n    Circle(r: i32)\n}\nexport Pick(a: &i32, b: &i32 into a): &i32 from a, b {\n    Handle(id) := Handle(id: 1)\n    *a = id\n    match Shape.Dot {\n        .Dot { return a }\n        .Circle(r: _) { return b }\n    }\n}\n"
+    file := try load.SourceFile.New(sys.arena, 0, "g9b.mk", src)
+    tokens := try lex.ScanFile(sys.arena, &file)
+    var diags := diag.DiagList.New(sys.arena)
+    ast := try File(sys.arena, &file, tokens[..], mut diags)
+    Assert(!diags.HasErrors())
+    Assert(ast.structs.Len() == 2)
+    Assert(ast.structs[0].is_linear && ast.structs[0].exported)
+    Assert(ast.structs[1].is_plain && ast.structs[1].is_view)
+    Assert(ast.enums.Len() == 1 && ast.enums[0].variants_len == 2)
+    f := &ast.functions[0]
+    Assert(f.from_len == 2)
+    Assert(ast.FuncParams(f)[1].into_len == 1)
+    stmts := ast.StmtSlice(f.stmts_start, f.stmts_len)
+    Assert(stmts.Len() == 3)
+    Assert(ast.stmts[stmts[0]] is .Destruct(
+        type_tok: _,
+        fields_start: _,
+        fields_len: 1,
+        value: _,
+        span: _,
+    ))
+    Assert(ast.stmts[stmts[1]] is .Assign(target: _, op: .Set, value: _, span: _))
+    Assert(ast.stmts[stmts[2]] is .Match(
+        keyword_tok: _,
+        scrutinee: _,
+        arms_start: _,
+        arms_len: 2,
+        span: _,
+    ))
 }
 
 test "precedence, nested calls, control flow, and loop errors match stage 0" (sys: &System) {

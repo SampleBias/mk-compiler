@@ -62,6 +62,8 @@ export enum Kind {
     ShrEq
     PlusPlus
     MinusMinus
+    Dot
+    DotDot
     KwAsm
     KwBecome
     KwBreak
@@ -194,6 +196,8 @@ export Kind.Label(self): str {
         .ShrEq { ">>=" }
         .PlusPlus { "++" }
         .MinusMinus { "--" }
+        .Dot { "." }
+        .DotDot { ".." }
         .KwAsm { "asm" }
         .KwBecome { "become" }
         .KwBreak { "break" }
@@ -373,6 +377,9 @@ Punct(text: str, i: int): (kind: Kind, width: int) {
         b',' { (kind: .Comma, width: 1) }
         b';' { (kind: .Semi, width: 1) }
         b'~' { (kind: .Tilde, width: 1) }
+        b'.' {
+            if b1 == b'.' { (kind: .DotDot, width: 2) } else { (kind: .Dot, width: 1) }
+        }
         b':' {
             if b1 == b'=' { (kind: .ColonEq, width: 2) } else { (kind: .Colon, width: 1) }
         }

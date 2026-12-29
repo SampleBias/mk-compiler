@@ -57,3 +57,30 @@ G9a covers scalar expressions (grouping, unary `-`/`!`/`~`, binary arithmetic/wr
 | parse.break-outside (E0101) | parse | `$MK_STAGE0 check --json .mirfix/break-outside.mk` | `$MK_PRODUCT check --json .mirfix/break-outside.mk` | in |
 | mir.uninit-read (E0403) | borrow | `$MK_STAGE0 check --json $CODES/E0403.mk` | `$MK_PRODUCT check --json $CODES/E0403.mk` | in |
 | mir.assign-immutable (E0404) | borrow | `$MK_STAGE0 check --json $CODES/E0404.mk` | `$MK_PRODUCT check --json $CODES/E0404.mk` | in |
+
+G9b covers struct declarations (`struct`, `linear struct`, `view struct`, `plain view struct`, field visibility), enum declarations (tag-only and payload variants), shared and exclusive references (`&T`, `mut T`), `from` and `into` flow clauses, export kind and visibility checks (`E0410`, `E0412`, `E0601`), struct/enum construction and contextual `.Variant` (`E0305`), field projection with auto-deref, `&place`/`mut place`/`*expr`, place assignments, struct destructuring (`Type(f) := v`), R12 reborrowing, `match` statements with exhaustiveness checking (`E0306`), projected-place MIR (`Deref`, `Field`, `Downcast`, `Copy`/`Move`, `Ref`, `Aggregate`, `Discriminant`, `SwitchInt`), and MIR borrow checking (`E0401`, `E0402`, `E0405`, `E0409`, `E0501`–`E0505`, `E0507`, `E0508`, `E0602`–`E0604`, and private flow inference). Run `scripts/gate-borrow.sh` to compare the rows.
+
+| row | stage | stage0 command | product command | status |
+|---|---|---|---|---|
+| borrow.types-and-loans | borrow | `$MK_STAGE0 check --json .borrowfix/types-and-loans.mk` | `$MK_PRODUCT check --json .borrowfix/types-and-loans.mk` | in |
+| check.reborrow-required (E0301) | types | `$MK_STAGE0 check --json $CODES/E0301_reborrow.mk` | `$MK_PRODUCT check --json $CODES/E0301_reborrow.mk` | in |
+| check.struct-fields (E0305) | types | `$MK_STAGE0 check --json $CODES/E0305.mk` | `$MK_PRODUCT check --json $CODES/E0305.mk` | in |
+| check.dot-variant-fields (E0305) | types | `$MK_STAGE0 check --json $CODES/E0305_dot_variant.mk` | `$MK_PRODUCT check --json $CODES/E0305_dot_variant.mk` | in |
+| check.match-exhaustive (E0306) | types | `$MK_STAGE0 check --json $CODES/E0306.mk` | `$MK_PRODUCT check --json $CODES/E0306.mk` | in |
+| check.export-kind (E0410) | types | `$MK_STAGE0 check --json $CODES/E0410_linear.mk` | `$MK_PRODUCT check --json $CODES/E0410_linear.mk` | in |
+| check.private-in-sig (E0412) | types | `$MK_STAGE0 check --json $CODES/E0412.mk` | `$MK_PRODUCT check --json $CODES/E0412.mk` | in |
+| borrow.use-after-move (E0401) | borrow | `$MK_STAGE0 check --json .borrowfix/use-after-move.mk` | `$MK_PRODUCT check --json .borrowfix/use-after-move.mk` | in |
+| borrow.unconsumed-linear (E0402) | borrow | `$MK_STAGE0 check --json .borrowfix/unconsumed-linear.mk` | `$MK_PRODUCT check --json .borrowfix/unconsumed-linear.mk` | in |
+| borrow.move-in-loop (E0405) | borrow | `$MK_STAGE0 check --json .borrowfix/move-in-loop.mk` | `$MK_PRODUCT check --json .borrowfix/move-in-loop.mk` | in |
+| borrow.move-from-ref (E0409) | borrow | `$MK_STAGE0 check --json .borrowfix/move-from-ref.mk` | `$MK_PRODUCT check --json .borrowfix/move-from-ref.mk` | in |
+| borrow.exclusive-conflict (E0501) | borrow | `$MK_STAGE0 check --json $CODES/E0501.mk` | `$MK_PRODUCT check --json $CODES/E0501.mk` | in |
+| borrow.write-borrowed (E0502) | borrow | `$MK_STAGE0 check --json .borrowfix/write-borrowed.mk` | `$MK_PRODUCT check --json .borrowfix/write-borrowed.mk` | in |
+| borrow.move-borrowed (E0503) | borrow | `$MK_STAGE0 check --json .borrowfix/move-borrowed.mk` | `$MK_PRODUCT check --json .borrowfix/move-borrowed.mk` | in |
+| borrow.read-mut-borrowed (E0504) | borrow | `$MK_STAGE0 check --json .borrowfix/read-mut-borrowed.mk` | `$MK_PRODUCT check --json .borrowfix/read-mut-borrowed.mk` | in |
+| borrow.loan-escapes (E0505) | borrow | `$MK_STAGE0 check --json .borrowfix/loan-escapes.mk` | `$MK_PRODUCT check --json .borrowfix/loan-escapes.mk` | in |
+| borrow.mut-through-shared (E0507) | borrow | `$MK_STAGE0 check --json $CODES/E0507.mk` | `$MK_PRODUCT check --json $CODES/E0507.mk` | in |
+| borrow.mut-borrow-imm (E0508) | borrow | `$MK_STAGE0 check --json .borrowfix/mut-borrow-imm.mk` | `$MK_PRODUCT check --json .borrowfix/mut-borrow-imm.mk` | in |
+| check.source-required (E0601) | types | `$MK_STAGE0 check --json $CODES/E0601.mk` | `$MK_PRODUCT check --json $CODES/E0601.mk` | in |
+| borrow.source-undeclared (E0602) | borrow | `$MK_STAGE0 check --json $CODES/E0602.mk` | `$MK_PRODUCT check --json $CODES/E0602.mk` | in |
+| borrow.returns-local (E0603) | borrow | `$MK_STAGE0 check --json $CODES/E0603.mk` | `$MK_PRODUCT check --json $CODES/E0603.mk` | in |
+| borrow.store-undeclared (E0604) | borrow | `$MK_STAGE0 check --json $CODES/E0604.mk` | `$MK_PRODUCT check --json $CODES/E0604.mk` | in |

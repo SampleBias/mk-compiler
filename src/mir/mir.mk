@@ -17,6 +17,22 @@ export struct Local {
     export span: load.Span
 }
 
+export enum Proj {
+    Deref
+    Field(index: int)
+    Downcast(variant: int)
+}
+
+export struct Place {
+    export local: int
+    export proj_start: int
+    export proj_len: int
+}
+
+export LocalPlace(local: int): Place {
+    return Place(local, proj_start: 0, proj_len: 0)
+}
+
 export enum UnOp {
     Neg
     Not
@@ -58,30 +74,60 @@ export BinOp.IsCompare(self): bool {
 }
 
 export enum Operand {
-    Copy(local: int)
+    Copy(place: Place)
+    Move(place: Place)
+    Extract(place: Place)
     ImmInt(ty: int, value: u64, negative: bool)
     ImmBool(value: bool)
+    ImmTag(ty: int, variant: int)
+}
+
+export enum AggKind {
+    Struct(decl_id: int)
+    Enum(decl_id: int, variant: int)
 }
 
 export enum Rvalue {
     Use(op: Operand)
+    Ref(mutable: bool, place: Place)
     Unary(op: UnOp, operand: Operand)
     Binary(op: BinOp, lhs: Operand, rhs: Operand)
+    Aggregate(kind: AggKind, ty: int, ops_start: int, ops_len: int)
+    Discriminant(place: Place)
 }
 
 export enum Stmt {
-    Assign(local: int, rvalue: Rvalue, span: load.Span)
+    Assign(place: Place, rvalue: Rvalue, span: load.Span)
+    Consume(place: Place, span: load.Span)
+    DiscardLinear(span: load.Span)
     ScopeEnd(local: int, span: load.Span)
+}
+
+export struct SwitchTarget {
+    export value: int
+    export block: int
+}
+
+export struct LoopInfo {
+    export header: int
+    export exit: int
 }
 
 export enum Terminator {
     Goto(target: int, span: load.Span)
     Branch(cond: Operand, then_block: int, else_block: int, span: load.Span)
+    SwitchInt(
+        discr: Operand,
+        targets_start: int,
+        targets_len: int,
+        otherwise: int,
+        span: load.Span,
+    )
     Call(
         callee_sym: int,
         args_start: int,
         args_len: int,
-        dest: ?int,
+        dest: ?Place,
         next_block: int,
         span: load.Span,
     )
@@ -102,7 +148,10 @@ export view struct Body {
     export param_count: int
     export locals: List[Local]
     export blocks: List[Block]
-    export call_args: List[Operand]
+    export projs: List[Proj]
+    export operands: List[Operand]
+    export switch_targets: List[SwitchTarget]
+    export loops: List[LoopInfo]
     export span: load.Span
 }
 
@@ -111,6 +160,74 @@ export view struct Program {
 }
 
 export error Invalid(code: str, block: int, stmt: int)
+
+export Body.PlaceProjs(&self, place: Place): []Proj from self {
+    return self.projs[place.proj_start..place.proj_start + place.proj_len]
+}
+
+/// Computes the type of a projected MIR place, checking M2, M4, and M11 invariants.
+export PlaceType(
+    body: &Body,
+    place: Place,
+    types: &check.TypeTable,
+    block: int,
+    stmt: int,
+): Invalid!int {
+    var cur := try CheckLocal(body, place.local, block, stmt)
+    if place.proj_start < 0 || place.proj_len < 0 ||
+        place.proj_start + place.proj_len > body.projs.Len() {
+        fail Invalid(code: "M2", block, stmt)
+    }
+    var active_variant: ?int = none
+    for p in body.PlaceProjs(place) {
+        match p {
+            .Deref {
+                if active_variant.IsSome() { fail Invalid(code: "M4", block, stmt) }
+                if types.Get(cur) is .Ref(mutable: _, elem) {
+                    cur = elem
+                } else {
+                    fail Invalid(code: "M4", block, stmt)
+                }
+            }
+            .Downcast(variant) {
+                if active_variant.IsSome() { fail Invalid(code: "M4", block, stmt) }
+                if types.Get(cur) is .Enum(decl_id) {
+                    if variant < 0 || variant >= types.enums[decl_id].variants_len {
+                        fail Invalid(code: "M2", block, stmt)
+                    }
+                    active_variant = some(variant)
+                } else {
+                    fail Invalid(code: "M4", block, stmt)
+                }
+            }
+            .Field(index) {
+                if v := active_variant {
+                    if types.Get(cur) is .Enum(decl_id) {
+                        vinfo := &types.variants[types.enums[decl_id].variants_start + v]
+                        if index < 0 || index >= vinfo.fields_len {
+                            fail Invalid(code: "M2", block, stmt)
+                        }
+                        cur = types.field_infos[vinfo.fields_start + index].ty
+                        active_variant = none
+                    } else {
+                        fail Invalid(code: "M4", block, stmt)
+                    }
+                } else if types.Get(cur) is .Struct(decl_id) {
+                    sinfo := &types.structs[decl_id]
+                    if index < 0 || index >= sinfo.fields_len {
+                        fail Invalid(code: "M2", block, stmt)
+                    }
+                    cur = types.field_infos[sinfo.fields_start + index].ty
+                } else {
+                    fail Invalid(code: "M4", block, stmt)
+                }
+            }
+        }
+    }
+    if active_variant.IsSome() { fail Invalid(code: "M4", block, stmt) }
+    if cur == check.TyError { fail Invalid(code: "M11", block, stmt) }
+    return cur
+}
 
 /// Validates MIR invariants M1, M2, M4, M5, M11, and M12 on a lowered body.
 export Validate(
@@ -159,12 +276,17 @@ export Validate(
         if blk.id != bi { fail Invalid(code: "M2", block: bi, stmt: -1) }
         for si in 0..blk.stmts.Len() {
             match blk.stmts[si] {
-                .Assign(local, rvalue, span) {
+                .Assign(place, rvalue, span) {
                     try CheckSpan(span, bi, si)
-                    dest_ty := try CheckLocal(body, local, bi, si)
-                    rv_ty := try CheckRvalue(body, rvalue, bi, si)
+                    dest_ty := try PlaceType(body, place, types, bi, si)
+                    rv_ty := try CheckRvalue(body, types, rvalue, bi, si)
                     if dest_ty != rv_ty { fail Invalid(code: "M4", block: bi, stmt: si) }
                 }
+                .Consume(place, span) {
+                    try CheckSpan(span, bi, si)
+                    _ = try PlaceType(body, place, types, bi, si)
+                }
+                .DiscardLinear(span) { try CheckSpan(span, bi, si) }
                 .ScopeEnd(local, span) {
                     try CheckSpan(span, bi, si)
                     _ = try CheckLocal(body, local, bi, si)
@@ -178,15 +300,28 @@ export Validate(
             }
             .Branch(cond, then_block, else_block, span) {
                 try CheckSpan(span, bi, -1)
-                cond_ty := try CheckOperand(body, cond, bi, -1)
+                cond_ty := try CheckOperand(body, types, cond, bi, -1)
                 if cond_ty != check.TyBool { fail Invalid(code: "M4", block: bi, stmt: -1) }
                 try CheckBlock(body, then_block, bi)
                 try CheckBlock(body, else_block, bi)
             }
+            .SwitchInt(discr, targets_start, targets_len, otherwise, span) {
+                try CheckSpan(span, bi, -1)
+                discr_ty := try CheckOperand(body, types, discr, bi, -1)
+                if !check.IsIntegerType(discr_ty) { fail Invalid(code: "M4", block: bi, stmt: -1) }
+                if targets_start < 0 || targets_len < 0 ||
+                    targets_start + targets_len > body.switch_targets.Len() {
+                    fail Invalid(code: "M2", block: bi, stmt: -1)
+                }
+                for ti in targets_start..targets_start + targets_len {
+                    try CheckBlock(body, body.switch_targets[ti].block, bi)
+                }
+                try CheckBlock(body, otherwise, bi)
+            }
             .Call(callee_sym, args_start, args_len, dest, next_block, span) {
                 try CheckSpan(span, bi, -1)
                 try CheckBlock(body, next_block, bi)
-                if args_start < 0 || args_len < 0 || args_start + args_len > body.call_args.Len() {
+                if args_start < 0 || args_len < 0 || args_start + args_len > body.operands.Len() {
                     fail Invalid(code: "M2", block: bi, stmt: -1)
                 }
                 if callee_sym < 0 || callee_sym >= sym_types.Len() {
@@ -196,13 +331,19 @@ export Validate(
                     .Func(params_start, params_len, result) {
                         if args_len != params_len { fail Invalid(code: "M5", block: bi, stmt: -1) }
                         for k in 0..args_len {
-                            arg_ty := try CheckOperand(body, body.call_args[args_start + k], bi, -1)
+                            arg_ty := try CheckOperand(
+                                body,
+                                types,
+                                body.operands[args_start + k],
+                                bi,
+                                -1,
+                            )
                             if arg_ty != types.fn_params[params_start + k] {
                                 fail Invalid(code: "M5", block: bi, stmt: -1)
                             }
                         }
                         if d := dest {
-                            dest_ty := try CheckLocal(body, d, bi, -1)
+                            dest_ty := try PlaceType(body, d, types, bi, -1)
                             if dest_ty != result { fail Invalid(code: "M5", block: bi, stmt: -1) }
                         } else if result != check.TyVoid {
                             fail Invalid(code: "M5", block: bi, stmt: -1)
@@ -234,22 +375,58 @@ CheckLocal(body: &Body, local: int, block: int, stmt: int): Invalid!int {
     return ty
 }
 
-CheckOperand(body: &Body, op: Operand, block: int, stmt: int): Invalid!int {
+CheckOperand(
+    body: &Body,
+    types: &check.TypeTable,
+    op: Operand,
+    block: int,
+    stmt: int,
+): Invalid!int {
     return match op {
-        .Copy(local) { try CheckLocal(body, local, block, stmt) }
+        .Copy(place) { try PlaceType(body, place, types, block, stmt) }
+        .Move(place) { try PlaceType(body, place, types, block, stmt) }
+        .Extract(place) { try PlaceType(body, place, types, block, stmt) }
         .ImmInt(ty, value: _, negative: _) {
             if !check.IsIntegerType(ty) { fail Invalid(code: "M11", block, stmt) }
             ty
         }
         .ImmBool(value: _) { check.TyBool }
+        .ImmTag(ty, variant) {
+            if types.Get(ty) is .Enum(decl_id) {
+                if variant < 0 || variant >= types.enums[decl_id].variants_len {
+                    fail Invalid(code: "M2", block, stmt)
+                }
+                ty
+            } else {
+                fail Invalid(code: "M4", block, stmt)
+            }
+        }
     }
 }
 
-CheckRvalue(body: &Body, rv: Rvalue, block: int, stmt: int): Invalid!int {
+CheckRvalue(
+    body: &Body,
+    types: &check.TypeTable,
+    rv: Rvalue,
+    block: int,
+    stmt: int,
+): Invalid!int {
     return match rv {
-        .Use(op) { try CheckOperand(body, op, block, stmt) }
+        .Use(op) { try CheckOperand(body, types, op, block, stmt) }
+        .Ref(mutable, place) {
+            elem := try PlaceType(body, place, types, block, stmt)
+            var found := -1
+            for i in 0..types.types.Len() {
+                if types.types[i] is .Ref(mutable: m, elem: e), m == mutable && e == elem {
+                    found = i
+                    break
+                }
+            }
+            if found < 0 { fail Invalid(code: "M4", block, stmt) }
+            found
+        }
         .Unary(op, operand) {
-            ty := try CheckOperand(body, operand, block, stmt)
+            ty := try CheckOperand(body, types, operand, block, stmt)
             match op {
                 .Neg {
                     if !check.IsSignedType(ty) { fail Invalid(code: "M4", block, stmt) }
@@ -266,8 +443,8 @@ CheckRvalue(body: &Body, rv: Rvalue, block: int, stmt: int): Invalid!int {
             }
         }
         .Binary(op, lhs, rhs) {
-            lt := try CheckOperand(body, lhs, block, stmt)
-            rt := try CheckOperand(body, rhs, block, stmt)
+            lt := try CheckOperand(body, types, lhs, block, stmt)
+            rt := try CheckOperand(body, types, rhs, block, stmt)
             if op == .Shl || op == .Shr {
                 if !check.IsIntegerType(lt) || !check.IsIntegerType(rt) {
                     fail Invalid(code: "M4", block, stmt)
@@ -276,7 +453,7 @@ CheckRvalue(body: &Body, rv: Rvalue, block: int, stmt: int): Invalid!int {
             } else {
                 if lt != rt { fail Invalid(code: "M4", block, stmt) }
                 if op == .Eq || op == .Ne {
-                    if lt != check.TyBool && !check.IsIntegerType(lt) {
+                    if lt != check.TyBool && !check.IsIntegerType(lt) && !types.IsPayloadFreeEnum(lt) {
                         fail Invalid(code: "M4", block, stmt)
                     }
                     check.TyBool
@@ -285,6 +462,62 @@ CheckRvalue(body: &Body, rv: Rvalue, block: int, stmt: int): Invalid!int {
                     if op.IsCompare() { check.TyBool } else { lt }
                 }
             }
+        }
+        .Aggregate(kind, ty, ops_start, ops_len) {
+            if ops_start < 0 || ops_len < 0 || ops_start + ops_len > body.operands.Len() {
+                fail Invalid(code: "M2", block, stmt)
+            }
+            match kind {
+                .Struct(decl_id) {
+                    if types.Get(ty) is .Struct(decl_id: sid), sid == decl_id {} else {
+                        fail Invalid(code: "M4", block, stmt)
+                    }
+                    sinfo := &types.structs[decl_id]
+                    if ops_len != sinfo.fields_len { fail Invalid(code: "M4", block, stmt) }
+                    for k in 0..ops_len {
+                        op_ty := try CheckOperand(
+                            body,
+                            types,
+                            body.operands[ops_start + k],
+                            block,
+                            stmt,
+                        )
+                        if op_ty != types.field_infos[sinfo.fields_start + k].ty {
+                            fail Invalid(code: "M4", block, stmt)
+                        }
+                    }
+                    ty
+                }
+                .Enum(decl_id, variant) {
+                    if types.Get(ty) is .Enum(decl_id: eid), eid == decl_id {} else {
+                        fail Invalid(code: "M4", block, stmt)
+                    }
+                    einfo := &types.enums[decl_id]
+                    if variant < 0 || variant >= einfo.variants_len {
+                        fail Invalid(code: "M2", block, stmt)
+                    }
+                    vinfo := &types.variants[einfo.variants_start + variant]
+                    if ops_len != vinfo.fields_len { fail Invalid(code: "M4", block, stmt) }
+                    for k in 0..ops_len {
+                        op_ty := try CheckOperand(
+                            body,
+                            types,
+                            body.operands[ops_start + k],
+                            block,
+                            stmt,
+                        )
+                        if op_ty != types.field_infos[vinfo.fields_start + k].ty {
+                            fail Invalid(code: "M4", block, stmt)
+                        }
+                    }
+                    ty
+                }
+            }
+        }
+        .Discriminant(place) {
+            pty := try PlaceType(body, place, types, block, stmt)
+            if !(types.Get(pty) is .Enum(decl_id: _)) { fail Invalid(code: "M4", block, stmt) }
+            check.TyInt
         }
     }
 }
@@ -332,15 +565,23 @@ export Print(a: &Arena, body: &Body, types: &check.TypeTable): OutOfMemory!str f
         }
         for stmt in &blk.stmts {
             match *stmt {
-                .Assign(local, rvalue, span: _) {
+                .Assign(place, rvalue, span: _) {
                     try {
                         text.Push("    ")
-                        PushLocal(mut text, local)
+                        PushPlace(mut text, body, place)
                         text.Push(" = ")
-                        PushRvalue(mut text, rvalue)
+                        PushRvalue(mut text, body, types, rvalue)
                         text.Push("\n")
                     }
                 }
+                .Consume(place, span: _) {
+                    try {
+                        text.Push("    consume ")
+                        PushPlace(mut text, body, place)
+                        text.Push("\n")
+                    }
+                }
+                .DiscardLinear(span: _) { try text.Push("    discard_linear\n") }
                 .ScopeEnd(local, span: _) {
                     try {
                         text.Push("    scope_end ")
@@ -416,25 +657,58 @@ PushLocal(text: mut Text, id: int): OutOfMemory!void {
     try PushInt(text, id)
 }
 
-PushOperand(text: mut Text, op: Operand): OutOfMemory!void {
+PushPlace(text: mut Text, body: &Body, place: Place): OutOfMemory!void {
+    try PushLocal(text, place.local)
+    for p in body.PlaceProjs(place) {
+        match p {
+            .Deref { try text.Push(".*") }
+            .Field(index) {
+                try text.Push(".")
+                try PushInt(text, index)
+            }
+            .Downcast(variant) {
+                try text.Push(" as #")
+                try PushInt(text, variant)
+            }
+        }
+    }
+}
+
+PushOperand(text: mut Text, body: &Body, op: Operand): OutOfMemory!void {
     match op {
-        .Copy(local) { try PushLocal(text, local) }
+        .Copy(place) { try PushPlace(text, body, place) }
+        .Move(place) {
+            try text.Push("move ")
+            try PushPlace(text, body, place)
+        }
+        .Extract(place) {
+            try text.Push("extract ")
+            try PushPlace(text, body, place)
+        }
         .ImmInt(ty: _, value, negative) {
             if negative { try text.Push("-") }
             try PushU64(text, value)
         }
         .ImmBool(value) { try text.Push(if value { "true" } else { "false" }) }
+        .ImmTag(ty: _, variant) {
+            try text.Push("tag#")
+            try PushInt(text, variant)
+        }
     }
 }
 
-PushRvalue(text: mut Text, rv: Rvalue): OutOfMemory!void {
+PushRvalue(text: mut Text, body: &Body, types: &check.TypeTable, rv: Rvalue): OutOfMemory!void {
     match rv {
-        .Use(op) { try PushOperand(text, op) }
+        .Use(op) { try PushOperand(text, body, op) }
+        .Ref(mutable, place) {
+            try text.Push(if mutable { "mut " } else { "&" })
+            try PushPlace(text, body, place)
+        }
         .Unary(op, operand) {
             try {
                 text.Push(UnOpLabel(op))
                 text.Push("(")
-                PushOperand(text, operand)
+                PushOperand(text, body, operand)
                 text.Push(")")
             }
         }
@@ -442,9 +716,35 @@ PushRvalue(text: mut Text, rv: Rvalue): OutOfMemory!void {
             try {
                 text.Push(BinOpLabel(op))
                 text.Push("(")
-                PushOperand(text, lhs)
+                PushOperand(text, body, lhs)
                 text.Push(", ")
-                PushOperand(text, rhs)
+                PushOperand(text, body, rhs)
+                text.Push(")")
+            }
+        }
+        .Aggregate(kind, ty: _, ops_start, ops_len) {
+            match kind {
+                .Struct(decl_id) { try text.Push(types.structs[decl_id].name) }
+                .Enum(decl_id, variant) {
+                    vinfo := &types.variants[types.enums[decl_id].variants_start + variant]
+                    try {
+                        text.Push(types.enums[decl_id].name)
+                        text.Push(".")
+                        text.Push(vinfo.name)
+                    }
+                }
+            }
+            try text.Push("(")
+            for k in 0..ops_len {
+                if k > 0 { try text.Push(", ") }
+                try PushOperand(text, body, body.operands[ops_start + k])
+            }
+            try text.Push(")")
+        }
+        .Discriminant(place) {
+            try {
+                text.Push("discr(")
+                PushPlace(text, body, place)
                 text.Push(")")
             }
         }
@@ -460,16 +760,37 @@ PushTerm(text: mut Text, body: &Body, term: Terminator): OutOfMemory!void {
         .Branch(cond, then_block, else_block, span: _) {
             try {
                 text.Push("branch ")
-                PushOperand(text, cond)
+                PushOperand(text, body, cond)
                 text.Push(" ? bb")
                 PushInt(text, then_block)
                 text.Push(" : bb")
                 PushInt(text, else_block)
             }
         }
+        .SwitchInt(discr, targets_start, targets_len, otherwise, span: _) {
+            try {
+                text.Push("switch ")
+                PushOperand(text, body, discr)
+                text.Push(" [")
+            }
+            for k in 0..targets_len {
+                if k > 0 { try text.Push(", ") }
+                t := body.switch_targets[targets_start + k]
+                try {
+                    PushInt(text, t.value)
+                    text.Push(": bb")
+                    PushInt(text, t.block)
+                }
+            }
+            try {
+                text.Push(", _: bb")
+                PushInt(text, otherwise)
+                text.Push("]")
+            }
+        }
         .Call(callee_sym, args_start, args_len, dest, next_block, span: _) {
             if d := dest {
-                try PushLocal(text, d)
+                try PushPlace(text, body, d)
                 try text.Push(" = ")
             }
             try {
@@ -479,7 +800,7 @@ PushTerm(text: mut Text, body: &Body, term: Terminator): OutOfMemory!void {
             }
             for k in 0..args_len {
                 if k > 0 { try text.Push(", ") }
-                try PushOperand(text, body.call_args[args_start + k])
+                try PushOperand(text, body, body.operands[args_start + k])
             }
             try text.Push(") -> bb")
             try PushInt(text, next_block)
@@ -489,7 +810,7 @@ PushTerm(text: mut Text, body: &Body, term: Terminator): OutOfMemory!void {
     }
 }
 
-test "Validate accepts well-formed MIR and catches M1, M2, M4, M5, and M11 violations" (sys: &System) {
+test "Validate accepts well-formed MIR and catches M1, M2, M4, M5, M11, and M12 violations" (sys: &System) {
     var types := try check.TypeTable.New(sys.arena)
     params := [check.TyInt]
     fn_ty := try types.AddFunc(params[..], check.TyInt)
@@ -501,10 +822,10 @@ test "Validate accepts well-formed MIR and catches M1, M2, M4, M5, and M11 viola
     try locals.Push(Local(id: 1, ty: check.TyInt, kind: .Param, mutable: false, sym: 1, span))
     var stmts := List[Stmt].New(sys.arena)
     try stmts.Push(.Assign(
-        local: 0,
+        place: LocalPlace(0),
         rvalue: .Binary(
             op: .Add,
-            lhs: .Copy(local: 1),
+            lhs: .Copy(place: LocalPlace(1)),
             rhs: .ImmInt(ty: check.TyInt, value: 1, negative: false),
         ),
         span,
@@ -518,7 +839,10 @@ test "Validate accepts well-formed MIR and catches M1, M2, M4, M5, and M11 viola
         param_count: 1,
         locals,
         blocks,
-        call_args: List[Operand].New(sys.arena),
+        projs: List[Proj].New(sys.arena),
+        operands: List[Operand].New(sys.arena),
+        switch_targets: List[SwitchTarget].New(sys.arena),
+        loops: List[LoopInfo].New(sys.arena),
         span,
     )
     try Validate(&body, &types, sym_types[..])
@@ -526,11 +850,19 @@ test "Validate accepts well-formed MIR and catches M1, M2, M4, M5, and M11 viola
     Assert(printed == "fn Inc(_1: int): int {\n  _0: int // return var\n  _1: int // param\n  bb0:\n    _0 = Add(_1, 1)\n    return\n}\n")
 
     // M4: assigning bool into int local.
-    body.blocks[0].stmts[0] = .Assign(local: 0, rvalue: .Use(op: .ImmBool(value: true)), span)
+    body.blocks[0].stmts[0] = .Assign(
+        place: LocalPlace(0),
+        rvalue: .Use(op: .ImmBool(value: true)),
+        span,
+    )
     Assert(Validate(&body, &types, sym_types[..]) is err(Invalid(code: "M4", block: 0, stmt: 0)))
 
     // M2: out-of-range goto target.
-    body.blocks[0].stmts[0] = .Assign(local: 0, rvalue: .Use(op: .Copy(local: 1)), span)
+    body.blocks[0].stmts[0] = .Assign(
+        place: LocalPlace(0),
+        rvalue: .Use(op: .Copy(place: LocalPlace(1))),
+        span,
+    )
     body.blocks[0].term = .Goto(target: 99, span)
     Assert(Validate(&body, &types, sym_types[..]) is err(Invalid(code: "M2", block: 0, stmt: -1)))
 
@@ -539,7 +871,7 @@ test "Validate accepts well-formed MIR and catches M1, M2, M4, M5, and M11 viola
         callee_sym: 0,
         args_start: 0,
         args_len: 0,
-        dest: some(0),
+        dest: some(LocalPlace(0)),
         next_block: 0,
         span,
     )
@@ -565,6 +897,10 @@ test "Validate accepts well-formed MIR and catches M1, M2, M4, M5, and M11 viola
     // M12: invalid span (end < start).
     body.locals[0] = Local(id: 0, ty: check.TyInt, kind: .Return, mutable: true, sym: -1, span)
     bad_span := load.Span(file: 0, start: 5, end: 2)
-    body.blocks[0].stmts[0] = .Assign(local: 0, rvalue: .Use(op: .Copy(local: 1)), span: bad_span)
+    body.blocks[0].stmts[0] = .Assign(
+        place: LocalPlace(0),
+        rvalue: .Use(op: .Copy(place: LocalPlace(1))),
+        span: bad_span,
+    )
     Assert(Validate(&body, &types, sym_types[..]) is err(Invalid(code: "M12", block: 0, stmt: 0)))
 }

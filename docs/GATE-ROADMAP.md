@@ -260,6 +260,7 @@ Status values: `pending`, `active`, `passed`, `blocked`, `closed`.
 | G8 Names and types | passed | `src/resolve`, `src/check`, `evidence/G8-check.txt`, ledger rows for the names and types slice |
 | G8.1 Cleanup and pre-G9 IR refactor | passed | `src/diag`, enum `lex.Kind` + `load.Span`/`SourceFile`, arena-indexed `Ast`/`Resolution`/`TypeTable`/`TypedFile`, `resolve -> check` order, `evidence/G8.1-ir-refactor.txt` |
 | G9a Expressions, CFG, and MIR lowering | passed | `src/mir` (`Validate`, `Print`), `src/lower`, `src/borrow` (`E0403`/`E0404`), `scripts/gate-mir.sh`, `evidence/G9a-mir.txt` |
+| G9b Structs, enums, refs, and MIR borrow | active | Structs/enums/refs/`match`, projected-place MIR, `src/borrow` moves/loans/flows (`E0401`–`E0604`), `scripts/gate-borrow.sh`, `evidence/G9b-borrow.txt` |
 | G9 MIR, borrow, comptime | pending | Same E04xx–E06xx and the comptime codes on that slice (G9a MIR, G9b borrow/loans, G9c comptime/gen) |
 | G10 Codegen | pending | One `Main` returning `int`, same exit code as stage 0 |
 | G11 Runtime surface | pending | Hello world, same stdout as stage 0, `std` compiled by the product |

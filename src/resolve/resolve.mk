@@ -6,6 +6,8 @@ import std.ascii
 
 export enum SymbolKind {
     Function
+    Struct
+    Enum
     Param
     Local
 }
@@ -13,6 +15,7 @@ export enum SymbolKind {
 export struct Symbol {
     export id: int
     export kind: SymbolKind
+    export decl_index: int
     export name_tok: int
     export mutable: bool
     export span: load.Span
@@ -20,10 +23,16 @@ export struct Symbol {
 
 export view struct Resolution {
     export symbols: List[Symbol]
+    export struct_syms: List[int]
+    export enum_syms: List[int]
     export func_syms: List[int]
     export param_syms: List[int]
     export stmt_syms: List[int]
+    export type_targets: List[int]
     export expr_targets: List[int]
+    export pat_field_syms: List[int]
+    export arm_enum_syms: List[int]
+    export clause_param_idx: List[int]
     export sym_used: List[bool]
 }
 
@@ -47,6 +56,8 @@ struct Resolver {
 
 error Stop
 
+const ScalarPrimNames = ["void", "bool", "int", "i32", "i64", "u8"]
+
 const ReservedNames = [
     "true", "false", "some", "none", "fields", "Assert", "Panic", "Cast", "Trunc",
     "SizeOf", "AlignOf", "Target", "Plain", "Send", "Share", "Freeze", "Fields",
@@ -67,7 +78,7 @@ const PreludeNames = [
     "Type", "TypeKind", "Utf8Error", "Variant", "Words", "WriteError", "Writer",
 ]
 
-/// Resolves declarations, nested block scopes, and calls into dense symbol IDs.
+/// Resolves structs, enums, functions, types, flow clauses, places, and patterns into symbol IDs.
 export File(
     a: &Arena,
     file: &load.SourceFile,
@@ -75,21 +86,39 @@ export File(
     ast: &parse.Ast,
     diags: mut diag.DiagList,
 ): OutOfMemory!Resolution from a {
+    var struct_syms := List[int].New(a)
+    try struct_syms.Resize(ast.structs.Len(), -1)
+    var enum_syms := List[int].New(a)
+    try enum_syms.Resize(ast.enums.Len(), -1)
     var func_syms := List[int].New(a)
     try func_syms.Resize(ast.functions.Len(), -1)
     var param_syms := List[int].New(a)
     try param_syms.Resize(ast.params.Len(), -1)
     var stmt_syms := List[int].New(a)
     try stmt_syms.Resize(ast.stmts.Len(), -1)
+    var type_targets := List[int].New(a)
+    try type_targets.Resize(ast.type_exprs.Len(), -1)
     var expr_targets := List[int].New(a)
     try expr_targets.Resize(ast.exprs.Len(), -1)
+    var pat_field_syms := List[int].New(a)
+    try pat_field_syms.Resize(ast.pat_fields.Len(), -1)
+    var arm_enum_syms := List[int].New(a)
+    try arm_enum_syms.Resize(ast.match_arms.Len(), -1)
+    var clause_param_idx := List[int].New(a)
+    try clause_param_idx.Resize(ast.clause_toks.Len(), -1)
 
     var res := Resolution(
         symbols: List[Symbol].New(a),
+        struct_syms,
+        enum_syms,
         func_syms,
         param_syms,
         stmt_syms,
+        type_targets,
         expr_targets,
+        pat_field_syms,
+        arm_enum_syms,
+        clause_param_idx,
         sym_used: List[bool].New(a),
     )
     var r := Resolver(
@@ -115,9 +144,58 @@ Resolver.FileLoop(
     res: mut Resolution,
     diags: mut diag.DiagList,
 ): Stop|OutOfMemory!void {
+    for si in 0..ast.structs.Len() {
+        sd := &ast.structs[si]
+        res.struct_syms[si] = try self.DeclareModule(
+            a,
+            source,
+            res,
+            .Struct,
+            si,
+            sd.name_tok,
+            diags,
+        )
+    }
+    for ei in 0..ast.enums.Len() {
+        ed := &ast.enums[ei]
+        res.enum_syms[ei] = try self.DeclareModule(a, source, res, .Enum, ei, ed.name_tok, diags)
+    }
     for fi in 0..ast.functions.Len() {
         f := &ast.functions[fi]
-        res.func_syms[fi] = try self.DeclareModule(a, source, res, f.name_tok, diags)
+        res.func_syms[fi] = try self.DeclareModule(a, source, res, .Function, fi, f.name_tok, diags)
+    }
+
+    for si in 0..ast.structs.Len() {
+        sd := &ast.structs[si]
+        try self.CheckFieldDecls(a, source, res, ast, sd.fields_start, sd.fields_len, diags)
+    }
+    for ei in 0..ast.enums.Len() {
+        ed := &ast.enums[ei]
+        var seen := Map[str, bool].New(a)
+        for vi in ed.variants_start..ed.variants_start + ed.variants_len {
+            vd := &ast.variants[vi]
+            vname := lex.Text(source, self.tokens[vd.name_tok])
+            vkey := try Fold(a, vname)
+            if seen.Has(&vkey) {
+                try diags.Push(
+                    .Names,
+                    "E0206",
+                    "name already declared in this scope",
+                    self.tokens[vd.name_tok].span,
+                )
+            } else {
+                try seen.Set(vkey, true)
+            }
+            if !ValidSpelling(vname, true) {
+                try diags.Push(
+                    .Names,
+                    "E0207",
+                    "incorrect spelling or casing for this name",
+                    self.tokens[vd.name_tok].span,
+                )
+            }
+            try self.CheckFieldDecls(a, source, res, ast, vd.fields_start, vd.fields_len, diags)
+        }
     }
 
     for fi in 0..ast.functions.Len() {
@@ -126,18 +204,147 @@ Resolver.FileLoop(
         fn_scope := try self.PushScope(a, none)
         for pi in f.params_start..f.params_start + f.params_len {
             param := &ast.params[pi]
+            try self.ResolveType(a, source, res, ast, param.type_id, diags)
             res.param_syms[pi] = try self.DeclareLocal(
                 a,
                 source,
                 res,
                 fn_scope,
                 .Param,
+                pi,
                 param.name_tok,
                 false,
                 diags,
             )
         }
+        if rt := f.result_type {
+            try self.ResolveType(a, source, res, ast, rt, diags)
+        }
+        for pi in f.params_start..f.params_start + f.params_len {
+            param := &ast.params[pi]
+            try self.ResolveClauseParams(
+                source,
+                res,
+                ast,
+                f,
+                param.into_start,
+                param.into_len,
+                diags,
+            )
+        }
+        try self.ResolveClauseParams(source, res, ast, f, f.from_start, f.from_len, diags)
         try self.ResolveStmts(a, source, res, fn_scope, ast, f.stmts_start, f.stmts_len, diags)
+    }
+}
+
+Resolver.CheckFieldDecls(
+    &self,
+    a: &Arena,
+    source: str,
+    res: mut Resolution,
+    ast: &parse.Ast,
+    start: int,
+    len: int,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!void {
+    var seen := Map[str, bool].New(a)
+    for idx in start..start + len {
+        fd := &ast.field_decls[idx]
+        fname := lex.Text(source, self.tokens[fd.name_tok])
+        fkey := try Fold(a, fname)
+        if seen.Has(&fkey) {
+            try diags.Push(
+                .Names,
+                "E0206",
+                "name already declared in this scope",
+                self.tokens[fd.name_tok].span,
+            )
+        } else {
+            try seen.Set(fkey, true)
+        }
+        if !ValidSpelling(fname, false) {
+            try diags.Push(
+                .Names,
+                "E0207",
+                "incorrect spelling or casing for this name",
+                self.tokens[fd.name_tok].span,
+            )
+        }
+        try self.ResolveType(a, source, res, ast, fd.type_id, diags)
+    }
+}
+
+Resolver.ResolveClauseParams(
+    &self,
+    source: str,
+    res: mut Resolution,
+    ast: &parse.Ast,
+    f: &parse.Function,
+    start: int,
+    len: int,
+    diags: mut diag.DiagList,
+): OutOfMemory!void {
+    for ci in start..start + len {
+        tok := ast.clause_toks[ci]
+        name := lex.Text(source, self.tokens[tok])
+        var found := -1
+        for k in 0..f.params_len {
+            p := &ast.params[f.params_start + k]
+            if lex.Text(source, self.tokens[p.name_tok]) == name {
+                found = k
+                break
+            }
+        }
+        if found < 0 {
+            try diags.Push(
+                .Names,
+                "E0201",
+                "unknown parameter in flow clause",
+                self.tokens[tok].span,
+            )
+        } else {
+            res.clause_param_idx[ci] = found
+        }
+    }
+}
+
+Resolver.ResolveType(
+    &self,
+    a: &Arena,
+    source: str,
+    res: mut Resolution,
+    ast: &parse.Ast,
+    type_id: int,
+    diags: mut diag.DiagList,
+): Stop|OutOfMemory!void {
+    match ast.type_exprs[type_id] {
+        .Ref(mutable: _, inner, span: _) {
+            try self.ResolveType(a, source, res, ast, inner, diags)
+        }
+        .Named(tok, span) {
+            name := lex.Text(source, self.tokens[tok])
+            if ScalarPrimNames[..].Has(&name) { return }
+            if sym := self.module_exact.Get(&name) {
+                k := res.symbols[*sym].kind
+                if k == .Struct || k == .Enum {
+                    res.type_targets[type_id] = *sym
+                    res.sym_used[*sym] = true
+                    return
+                }
+            }
+            if ReservedNames[..].Has(&name) || PreludeNames[..].Has(&name) { return }
+            key := try Fold(a, name)
+            if d := self.module_folded.Get(&key), d.count == 1 {
+                try diags.Push(
+                    .Names,
+                    "E0207",
+                    "incorrect spelling or casing for this name",
+                    span,
+                )
+                return
+            }
+            try diags.Push(.Names, "E0201", "unknown type name", span)
+        }
     }
 }
 
@@ -154,12 +361,15 @@ Resolver.ResolveStmts(
 ): Stop|OutOfMemory!void {
     for si in ast.StmtSlice(start, len) {
         match ast.stmts[si] {
-            .Bind(name_tok, type_tok: _, init, mutable, span: _) {
+            .Bind(name_tok, type_id, init, mutable, span: _) {
+                if tid := type_id {
+                    try self.ResolveType(a, source, res, ast, tid, diags)
+                }
                 // Check name validity before resolving the initializer, then bind
                 // after so `x := x` rejects `x` as unknown rather than self-referential.
                 key := try self.CheckLocalDecl(a, source, scope_id, name_tok, diags)
                 if init_id := init {
-                    try self.BindExpr(a, source, res, scope_id, ast, init_id, false, diags)
+                    try self.BindExpr(a, source, res, scope_id, ast, init_id, false, false, diags)
                 }
                 sym := try self.BindLocalSymbol(
                     a,
@@ -167,24 +377,56 @@ Resolver.ResolveStmts(
                     res,
                     scope_id,
                     .Local,
+                    si,
                     name_tok,
                     key,
                     mutable,
                 )
                 res.stmt_syms[si] = sym
             }
-            .Assign(target_tok, op: _, value, span: _) {
-                try self.BindExpr(a, source, res, scope_id, ast, value, false, diags)
-                res.stmt_syms[si] = try self.BindTarget(a, source, res, scope_id, target_tok, diags)
+            .Destruct(type_tok, fields_start, fields_len, value, span: _) {
+                try self.BindExpr(a, source, res, scope_id, ast, value, false, false, diags)
+                tname := lex.Text(source, self.tokens[type_tok])
+                res.stmt_syms[si] = try self.ResolveName(
+                    a,
+                    source,
+                    res,
+                    scope_id,
+                    tname,
+                    self.tokens[type_tok].span,
+                    true,
+                    true,
+                    diags,
+                )
+                for pfi in fields_start..fields_start + fields_len {
+                    pf := &ast.pat_fields[pfi]
+                    if bt := pf.bind_tok {
+                        res.pat_field_syms[pfi] = try self.DeclareLocal(
+                            a,
+                            source,
+                            res,
+                            scope_id,
+                            .Local,
+                            pfi,
+                            bt,
+                            false,
+                            diags,
+                        )
+                    }
+                }
+            }
+            .Assign(target, op: _, value, span: _) {
+                try self.BindExpr(a, source, res, scope_id, ast, value, false, false, diags)
+                try self.BindExpr(a, source, res, scope_id, ast, target, false, false, diags)
             }
             .Discard(value, span: _) {
-                try self.BindExpr(a, source, res, scope_id, ast, value, false, diags)
+                try self.BindExpr(a, source, res, scope_id, ast, value, false, false, diags)
             }
             .ExprStmt(expr, span: _) {
-                try self.BindExpr(a, source, res, scope_id, ast, expr, false, diags)
+                try self.BindExpr(a, source, res, scope_id, ast, expr, false, false, diags)
             }
             .If(cond, then_start, then_len, else_start, else_len, span: _) {
-                try self.BindExpr(a, source, res, scope_id, ast, cond, false, diags)
+                try self.BindExpr(a, source, res, scope_id, ast, cond, false, false, diags)
                 then_scope := try self.PushScope(a, some(scope_id))
                 try self.ResolveStmts(a, source, res, then_scope, ast, then_start, then_len, diags)
                 if else_len > 0 {
@@ -203,10 +445,66 @@ Resolver.ResolveStmts(
             }
             .Loop(cond, body_start, body_len, span: _) {
                 if cid := cond {
-                    try self.BindExpr(a, source, res, scope_id, ast, cid, false, diags)
+                    try self.BindExpr(a, source, res, scope_id, ast, cid, false, false, diags)
                 }
                 body_scope := try self.PushScope(a, some(scope_id))
                 try self.ResolveStmts(a, source, res, body_scope, ast, body_start, body_len, diags)
+            }
+            .Match(keyword_tok: _, scrutinee, arms_start, arms_len, span: _) {
+                try self.BindExpr(a, source, res, scope_id, ast, scrutinee, false, false, diags)
+                for ai in arms_start..arms_start + arms_len {
+                    arm := &ast.match_arms[ai]
+                    arm_scope := try self.PushScope(a, some(scope_id))
+                    if arm.pattern is .Variant(
+                        enum_tok,
+                        variant_tok: _,
+                        has_parens: _,
+                        fields_start,
+                        fields_len,
+                        span: _,
+                    ) {
+                        if et := enum_tok {
+                            ename := lex.Text(source, self.tokens[et])
+                            if sym := self.module_exact.Get(&ename), res.symbols[*sym].kind == .Enum {
+                                res.arm_enum_syms[ai] = *sym
+                                res.sym_used[*sym] = true
+                            } else {
+                                try diags.Push(
+                                    .Names,
+                                    "E0201",
+                                    "unknown enum name",
+                                    self.tokens[et].span,
+                                )
+                            }
+                        }
+                        for pfi in fields_start..fields_start + fields_len {
+                            pf := &ast.pat_fields[pfi]
+                            if bt := pf.bind_tok {
+                                res.pat_field_syms[pfi] = try self.DeclareLocal(
+                                    a,
+                                    source,
+                                    res,
+                                    arm_scope,
+                                    .Local,
+                                    pfi,
+                                    bt,
+                                    false,
+                                    diags,
+                                )
+                            }
+                        }
+                    }
+                    try self.ResolveStmts(
+                        a,
+                        source,
+                        res,
+                        arm_scope,
+                        ast,
+                        arm.body_start,
+                        arm.body_len,
+                        diags,
+                    )
+                }
             }
             .Block(stmts_start, stmts_len, span: _) {
                 child := try self.PushScope(a, some(scope_id))
@@ -216,7 +514,7 @@ Resolver.ResolveStmts(
             .Continue(keyword_tok: _, span: _) {}
             .Return(keyword_tok: _, value, span: _) {
                 if expr_id := value {
-                    try self.BindExpr(a, source, res, scope_id, ast, expr_id, false, diags)
+                    try self.BindExpr(a, source, res, scope_id, ast, expr_id, false, false, diags)
                 }
             }
         }
@@ -262,6 +560,7 @@ Resolver.AddSymbol(
     &self,
     res: mut Resolution,
     kind: SymbolKind,
+    decl_index: int,
     name_tok: int,
     mutable: bool,
 ): OutOfMemory!int {
@@ -269,6 +568,7 @@ Resolver.AddSymbol(
     try res.symbols.Push(Symbol(
         id,
         kind,
+        decl_index,
         name_tok,
         mutable,
         span: self.tokens[name_tok].span,
@@ -282,6 +582,8 @@ Resolver.DeclareModule(
     a: &Arena,
     source: str,
     res: mut Resolution,
+    kind: SymbolKind,
+    decl_index: int,
     name_tok: int,
     diags: mut diag.DiagList,
 ): Stop|OutOfMemory!int {
@@ -290,7 +592,7 @@ Resolver.DeclareModule(
         try diags.Push(
             .Names,
             "unsupported",
-            "name outside the G9a slice",
+            "name outside the G9b slice",
             self.tokens[name_tok].span,
         )
         fail Stop
@@ -312,7 +614,7 @@ Resolver.DeclareModule(
             self.tokens[name_tok].span,
         )
     }
-    sym := try self.AddSymbol(res, .Function, name_tok, false)
+    sym := try self.AddSymbol(res, kind, decl_index, name_tok, false)
     if !self.module_exact.Has(&name) {
         // Dup keeps temporary map keys arena-owned so File needs no *file into a clause.
         try self.module_exact.Set(try a.Dup(name), sym)
@@ -333,12 +635,23 @@ Resolver.DeclareLocal(
     res: mut Resolution,
     scope_id: int,
     kind: SymbolKind,
+    decl_index: int,
     name_tok: int,
     mutable: bool,
     diags: mut diag.DiagList,
 ): Stop|OutOfMemory!int {
     key := try self.CheckLocalDecl(a, source, scope_id, name_tok, diags)
-    return try self.BindLocalSymbol(a, source, res, scope_id, kind, name_tok, key, mutable)
+    return try self.BindLocalSymbol(
+        a,
+        source,
+        res,
+        scope_id,
+        kind,
+        decl_index,
+        name_tok,
+        key,
+        mutable,
+    )
 }
 
 Resolver.CheckLocalDecl(
@@ -354,7 +667,7 @@ Resolver.CheckLocalDecl(
         try diags.Push(
             .Names,
             "unsupported",
-            "name outside the G9a slice",
+            "name outside the G9b slice",
             self.tokens[name_tok].span,
         )
         fail Stop
@@ -388,12 +701,13 @@ Resolver.BindLocalSymbol(
     res: mut Resolution,
     scope_id: int,
     kind: SymbolKind,
+    decl_index: int,
     name_tok: int,
     key: str,
     mutable: bool,
 ): OutOfMemory!int {
     name := lex.Text(source, self.tokens[name_tok])
-    sym := try self.AddSymbol(res, kind, name_tok, mutable)
+    sym := try self.AddSymbol(res, kind, decl_index, name_tok, mutable)
     try self.scopes[scope_id].exact.Set(try a.Dup(name), sym)
     if prev := self.scopes[scope_id].folded.Get(&key) {
         next := FoldedEntry(sym: prev.sym, count: prev.count + 1)
@@ -402,28 +716,6 @@ Resolver.BindLocalSymbol(
         try self.scopes[scope_id].folded.Set(key, FoldedEntry(sym, count: 1))
     }
     return sym
-}
-
-Resolver.BindTarget(
-    &self,
-    a: &Arena,
-    source: str,
-    res: mut Resolution,
-    scope_id: int,
-    target_tok: int,
-    diags: mut diag.DiagList,
-): Stop|OutOfMemory!int {
-    tok := self.tokens[target_tok]
-    return try self.ResolveName(
-        a,
-        source,
-        res,
-        scope_id,
-        lex.Text(source, tok),
-        tok.span,
-        false,
-        diags,
-    )
 }
 
 Resolver.BindExpr(
@@ -435,30 +727,55 @@ Resolver.BindExpr(
     ast: &parse.Ast,
     expr_id: int,
     as_callee: bool,
+    allow_enum: bool,
     diags: mut diag.DiagList,
 ): Stop|OutOfMemory!void {
     match ast.exprs[expr_id] {
         .Name(tok, span) {
             name := lex.Text(source, self.tokens[tok])
-            sym := try self.ResolveName(a, source, res, scope_id, name, span, as_callee, diags)
+            sym := try self.ResolveName(
+                a,
+                source,
+                res,
+                scope_id,
+                name,
+                span,
+                as_callee,
+                allow_enum,
+                diags,
+            )
             res.expr_targets[expr_id] = sym
         }
         .Integer(tok: _, value: _, span: _) {}
         .Boolean(tok: _, value: _, span: _) {}
         .Group(inner, span: _) {
-            try self.BindExpr(a, source, res, scope_id, ast, inner, false, diags)
+            try self.BindExpr(a, source, res, scope_id, ast, inner, false, false, diags)
         }
         .Unary(op: _, op_tok: _, operand, span: _) {
-            try self.BindExpr(a, source, res, scope_id, ast, operand, false, diags)
+            try self.BindExpr(a, source, res, scope_id, ast, operand, false, false, diags)
+        }
+        .Deref(operand, op_tok: _, span: _) {
+            try self.BindExpr(a, source, res, scope_id, ast, operand, false, false, diags)
+        }
+        .Borrow(mutable: _, operand, op_tok: _, span: _) {
+            try self.BindExpr(a, source, res, scope_id, ast, operand, false, false, diags)
+        }
+        .Field(base, field_tok: _, span: _) {
+            try self.BindExpr(a, source, res, scope_id, ast, base, false, true, diags)
+        }
+        .DotVariant(variant_tok: _, has_parens: _, args_start, args_len, span: _) {
+            for arg in ast.CallArgSlice(args_start, args_len) {
+                try self.BindExpr(a, source, res, scope_id, ast, arg.value, false, false, diags)
+            }
         }
         .Binary(op: _, op_tok: _, lhs, rhs, span: _) {
-            try self.BindExpr(a, source, res, scope_id, ast, lhs, false, diags)
-            try self.BindExpr(a, source, res, scope_id, ast, rhs, false, diags)
+            try self.BindExpr(a, source, res, scope_id, ast, lhs, false, false, diags)
+            try self.BindExpr(a, source, res, scope_id, ast, rhs, false, false, diags)
         }
         .Call(callee, args_start, args_len, span: _) {
-            try self.BindExpr(a, source, res, scope_id, ast, callee, true, diags)
-            for arg_id in ast.ExprSlice(args_start, args_len) {
-                try self.BindExpr(a, source, res, scope_id, ast, arg_id, false, diags)
+            try self.BindExpr(a, source, res, scope_id, ast, callee, true, false, diags)
+            for arg in ast.CallArgSlice(args_start, args_len) {
+                try self.BindExpr(a, source, res, scope_id, ast, arg.value, false, false, diags)
             }
         }
     }
@@ -472,25 +789,31 @@ Resolver.ResolveName(
     scope_id: int,
     name: str,
     span: load.Span,
-    allow_fn: bool,
+    as_callee: bool,
+    allow_enum: bool,
     diags: mut diag.DiagList,
 ): Stop|OutOfMemory!int {
     if sym := self.LookupExact(scope_id, &name) {
         res.sym_used[sym] = true
         return sym
     }
-    if fn_sym := self.module_exact.Get(&name) {
-        if allow_fn {
-            res.sym_used[*fn_sym] = true
-            return *fn_sym
+    if mod_sym := self.module_exact.Get(&name) {
+        kind := res.symbols[*mod_sym].kind
+        if as_callee && (kind == .Function || kind == .Struct) {
+            res.sym_used[*mod_sym] = true
+            return *mod_sym
         }
-        try diags.Push(.Names, "unsupported", "name outside the G9a slice", span)
+        if allow_enum && kind == .Enum {
+            res.sym_used[*mod_sym] = true
+            return *mod_sym
+        }
+        try diags.Push(.Names, "unsupported", "name outside the G9b slice", span)
         fail Stop
     }
     key := try Fold(a, name)
     builtin := BuiltinName(name, key)
     if builtin == name {
-        try diags.Push(.Names, "unsupported", "name outside the G9a slice", span)
+        try diags.Push(.Names, "unsupported", "name outside the G9b slice", span)
         fail Stop
     }
     local_folded := self.LookupFolded(scope_id, &key)
@@ -519,7 +842,7 @@ Resolver.ResolveName(
         return -1
     }
     if builtin != "" || name == "nil" || name == "null" {
-        try diags.Push(.Names, "unsupported", "name outside the G9a slice", span)
+        try diags.Push(.Names, "unsupported", "name outside the G9b slice", span)
         fail Stop
     }
     try diags.Push(.Names, "E0201", "unknown name", span)
@@ -575,7 +898,7 @@ test "each function resolves its own parameters, locals, calls, and mutability" 
     s_stmts := ast.StmtSlice(second.stmts_start, second.stmts_len)
     if ast.stmts[f_stmts[0]] is .Bind(
         name_tok: _,
-        type_tok: _,
+        type_id: _,
         init: some(init),
         mutable: _,
         span: _,
@@ -589,13 +912,29 @@ test "each function resolves its own parameters, locals, calls, and mutability" 
         Assert(res.expr_targets[init] == first_param)
         Assert(res.expr_targets[first_ret] == local_sym)
         Assert(res.expr_targets[callee] == res.func_syms[0])
-        Assert(res.expr_targets[ast.expr_lists[args_start]] == second_param)
+        Assert(res.expr_targets[ast.call_args[args_start].value] == second_param)
         Assert(res.sym_used[local_sym])
         Assert(res.symbols[local_sym].mutable)
         Assert(!res.symbols[first_param].mutable)
     } else {
         Assert(false)
     }
+}
+
+test "structs, enums, flow clauses, destructuring, and match bindings resolve cleanly" (sys: &System) {
+    src := "linear struct Handle {\n    id: i32\n}\nenum Shape {\n    Dot\n    Circle(r: i32)\n}\nRun(a: &i32, b: mut &i32, v: &i32 into b): &i32 from a {\n    Handle(id) := Handle(id: 1)\n    _ = id\n    match Shape.Circle(r: 2) {\n        .Dot { return a }\n        Shape.Circle(r) {\n            _ = r\n            return a\n        }\n    }\n}\n"
+    file := try load.SourceFile.New(sys.arena, 0, "g9b.mk", src)
+    tokens := try lex.ScanFile(sys.arena, &file)
+    var diags := diag.DiagList.New(sys.arena)
+    ast := try parse.File(sys.arena, &file, tokens[..], mut diags)
+    res := try File(sys.arena, &file, tokens[..], &ast, mut diags)
+    Assert(!diags.HasErrors())
+    Assert(res.symbols[res.struct_syms[0]].kind == .Struct)
+    Assert(res.symbols[res.enum_syms[0]].kind == .Enum)
+    f := &ast.functions[0]
+    Assert(res.clause_param_idx[f.from_start] == 0)
+    Assert(res.clause_param_idx[ast.FuncParams(f)[2].into_start] == 1)
+    Assert(res.arm_enum_syms[1] == res.enum_syms[0])
 }
 
 test "shadowing, invalid spelling, 3-way ambiguity, and multi-error collection match stage 0" (sys: &System) {
