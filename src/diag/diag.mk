@@ -51,6 +51,15 @@ export DiagList.Push(
     message: str into self,
     span: load.Span,
 ): OutOfMemory!void {
+    // Several loan paths can report the same error on one MIR instruction.
+    if phase == .Flow {
+        for item in &self.items {
+            if item.phase == phase && item.code == code && item.span.file == span.file &&
+                item.span.start == span.start && item.span.end == span.end {
+                return
+            }
+        }
+    }
     seq := self.items.Len()
     try self.items.Push(Diagnostic(phase, code, message, span, seq))
 }

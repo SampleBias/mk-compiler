@@ -1292,22 +1292,16 @@ CheckMatch(
 ): Stop|OutOfMemory!FlowSummary {
     scrut_ty := try ExprType(a, out, source, tokens, ast, res, scrutinee, none, diags)
     var enum_ty := scrut_ty
-    var ref_depth := 0
-    var all_mut := true
+    var bind_ref: ?bool = none
     for {
         if enum_ty == TyError { break }
         if out.types.Get(enum_ty) is .Ref(mutable, elem) {
-            ref_depth += 1
-            if !mutable { all_mut = false }
+            if bind_ref.IsNone() { bind_ref = some(mutable) }
             enum_ty = elem
         } else {
             break
         }
     }
-    if ast.exprs[scrutinee] is .Borrow(mutable, operand: _, op_tok: _, span: _) {
-        all_mut = mutable
-    }
-    bind_ref: ?bool = if ref_depth > 0 { some(all_mut) } else { none }
     var eid := -1
     if enum_ty != TyError, out.types.Get(enum_ty) is .Enum(decl_id) {
         eid = decl_id
@@ -2163,9 +2157,10 @@ test "the checker records inferred, contextual, and function signature types" (s
     var tbl := try TypeTable.New(sys.arena)
     ref_ty := try tbl.InternRef(false, TyInt)
     Assert(tbl.Get(ref_ty) is .Ref(mutable: false, elem: TyInt))
-    fn_params := [ref_ty]
+    fn_params := [ref_ty, TyU8]
     fn_ty := try tbl.AddFunc(fn_params[..], TyBool)
-    Assert(tbl.Get(fn_ty) is .Func(params_start: 0, params_len: 1, result: TyBool))
+    Assert(tbl.Get(fn_ty) is .Func(params_start: 0, params_len: 2, result: TyBool))
+    Assert(tbl.fn_params[0] == ref_ty && tbl.fn_params[1] == TyU8)
 
     miss_file := try load.SourceFile.New(sys.arena, 0, "miss.mk", "F(): int { return missing }\n")
     miss_toks := try lex.ScanFile(sys.arena, &miss_file)
@@ -2174,6 +2169,15 @@ test "the checker records inferred, contextual, and function signature types" (s
     miss_res := try resolve.File(sys.arena, &miss_file, miss_toks[..], &miss_ast, mut miss_diags)
     _ = try File(sys.arena, &miss_file, miss_toks[..], &miss_ast, &miss_res, mut miss_diags)
     Assert(miss_diags.Len() == 1 && miss_diags.Items()[0].code == "E0201")
+    Assert(miss_diags.EarliestPhase() is some(.Names))
+
+    init_file := try load.SourceFile.New(sys.arena, 0, "init.mk", "F(): int { x := missing }")
+    init_toks := try lex.ScanFile(sys.arena, &init_file)
+    var init_diags := diag.DiagList.New(sys.arena)
+    init_ast := try parse.File(sys.arena, &init_file, init_toks[..], mut init_diags)
+    _ = try resolve.File(sys.arena, &init_file, init_toks[..], &init_ast, mut init_diags)
+    Assert(init_diags.Len() == 1 && init_diags.Items()[0].code == "E0201")
+    Assert(init_diags.EarliestPhase() is some(.Names))
 }
 
 test "typed locals stay typed, out-of-slice signatures are unsupported, and multiple unused locals report" (sys: &System) {

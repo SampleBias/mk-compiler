@@ -596,15 +596,12 @@ Builder.LowerMatch(
     try self.PushScope(a)
     root := UnwrapGroup(ast, scrutinee)
     var scrut_ty := typed.expr_types[scrutinee]
-    var borrowed := false
-    var all_mut := true
+    borrowed := typed.types.Get(scrut_ty) is .Ref(mutable: _, elem: _)
     var scrut_place: mir.Place
-    if ast.exprs[root] is .Borrow(mutable, operand, op_tok: _, span: _) {
-        borrowed = true
-        all_mut = mutable
+    if ast.exprs[root] is .Borrow(mutable: _, operand, op_tok: _, span: _) {
         scrut_ty = typed.expr_types[operand]
         scrut_place = try self.LowerPlaceOrTemp(a, body, ast, res, typed, operand)
-    } else if typed.types.Get(scrut_ty) is .Ref(mutable: _, elem: _) {
+    } else if borrowed {
         scrut_place = try self.LowerPlaceOrTemp(a, body, ast, res, typed, scrutinee)
     } else {
         // Every arm sees the same owned temporary, even if it ignores the payload.
@@ -617,16 +614,14 @@ Builder.LowerMatch(
     self.stmt_temps.Truncate(0)
     var deref_projs := List[mir.Proj].New(a)
     for {
-        if typed.types.Get(scrut_ty) is .Ref(mutable, elem) {
+        if typed.types.Get(scrut_ty) is .Ref(mutable: _, elem) {
             try deref_projs.Push(.Deref)
-            if !borrowed && !mutable { all_mut = false }
             scrut_ty = elem
         } else {
             break
         }
     }
     if deref_projs.Len() > 0 {
-        borrowed = true
         scrut_place = try self.ExtendPlace(a, body, scrut_place, deref_projs[..])
     }
     var eid := -1
@@ -719,12 +714,16 @@ Builder.LowerMatch(
                     extra := [mir.Proj.Downcast(variant: vi), mir.Proj.Field(index: fidx)]
                     fplace := try self.ExtendPlace(a, body, scrut_place, extra[..])
                     if borrowed {
+                        mutable := typed.types.Get(typed.sym_types[sym]) is .Ref(
+                            mutable: true,
+                            elem: _,
+                        )
                         try self.EmitStmt(
                             body,
                             .Assign(
                                 place: mir.LocalPlace(lid),
-                                rvalue: .Ref(mutable: all_mut, place: fplace),
-                                span: pspan,
+                                rvalue: .Ref(mutable, place: fplace),
+                                span: res.symbols[sym].span,
                             ),
                         )
                     } else {
@@ -763,15 +762,20 @@ Builder.LowerMatch(
     }
 }
 
-IsPlaceExpr(ast: &parse.Ast, res: &resolve.Resolution, expr_id: int): bool {
+IsPlaceExpr(
+    ast: &parse.Ast,
+    res: &resolve.Resolution,
+    typed: &check.TypedFile,
+    expr_id: int,
+): bool {
     return match ast.exprs[expr_id] {
         .Name(tok: _, span: _) {
             sym := res.expr_targets[expr_id]
             sym >= 0 && (res.symbols[sym].kind == .Local || res.symbols[sym].kind == .Param)
         }
-        .Group(inner, span: _) { IsPlaceExpr(ast, res, inner) }
+        .Group(inner, span: _) { IsPlaceExpr(ast, res, typed, inner) }
         .Deref(operand: _, op_tok: _, span: _) { true }
-        .Field(base, field_tok: _, span: _) { IsPlaceExpr(ast, res, base) }
+        .Field(base: _, field_tok: _, span: _) { typed.expr_field_idx[expr_id] >= 0 }
         _ { false }
     }
 }
@@ -818,7 +822,7 @@ Builder.LowerPlaceOrTemp(
     typed: &check.TypedFile,
     expr_id: int,
 ): OutOfMemory!mir.Place {
-    if IsPlaceExpr(ast, res, expr_id) {
+    if IsPlaceExpr(ast, res, typed, expr_id) {
         return try self.LowerPlace(a, body, ast, res, typed, expr_id)
     }
     return try self.LowerTemp(a, body, ast, res, typed, expr_id)
@@ -863,6 +867,7 @@ IsCallBorrowArg(
         ast.exprs[UnwrapGroup(ast, expr_id)] is .Name(tok: _, span: _) && IsPlaceExpr(
             ast,
             res,
+            typed,
             expr_id,
         )
 }
@@ -910,8 +915,6 @@ Builder.LowerCallArgs(
         if IsBorrowArg(ast, arg.value) {
             ops[k] = try self.LowerExpr(a, body, ast, res, typed, arg.value)
         } else {
-            // R12: passing a `mut T` place to a `mut T` parameter without `into`
-            // reborrows (`mut *arg`) instead of moving the caller's local.
             place := try self.LowerPlace(a, body, ast, res, typed, arg.value)
             extra := [mir.Proj.Deref]
             reborrow_place := try self.ExtendPlace(a, body, place, extra[..])

@@ -13,12 +13,20 @@ struct Loan {
     mutable: bool
     place: mir.Place
     behind_deref: bool
+    referent_ty: int
     span: load.Span
+}
+
+struct Referent {
+    param: int
+    ty: int
+    field: int
 }
 
 struct FuncSummary {
     inferred: bool
-    // The first half names parameters, the second names values read through them.
+    // Parameter loans precede referent loans in every source mask.
+    referents: List[Referent]
     from_mask: List[bool]
     result_fields: List[List[bool]]
     stores: List[Store]
@@ -27,7 +35,20 @@ struct FuncSummary {
 struct Store {
     source: int
     target: int
+    path: StorePath
+}
+
+// Stage 0 keeps up to two field steps in a private write summary.
+struct StorePath {
     field: int
+    inner: int
+}
+
+const Whole = StorePath(field: -1, inner: -1)
+
+struct WriteTarget {
+    loan: int
+    path: StorePath
 }
 
 struct PlaceProps {
@@ -45,6 +66,7 @@ struct BodyContext {
     field_slot_start: List[int]
     field_slot_len: List[int]
     loans: List[Loan]
+    behind_start: List[int]
     stmt_loan: List[List[int]]
     stmt_site: List[List[int]]
     term_site: List[int]
@@ -72,12 +94,15 @@ export File(
     if n_funcs == 0 { return }
 
     var summaries := List[FuncSummary].New(a)
+    var contexts := List[BodyContext].New(a)
     for fi in 0..n_funcs {
         body := &prog.bodies[fi]
         sig := &typed.func_sigs[fi]
         pcount := body.param_count
+        var referents := List[Referent].New(a)
+        try contexts.Push(try BuildContext(a, body, &typed.types, mut referents))
         var fmask := List[bool].New(a)
-        try fmask.Resize(2 * pcount, false)
+        try fmask.Resize(pcount + referents.Len(), false)
         var stores := List[Store].New(a)
         var result_fields := List[List[bool]].New(a)
         inferred := !sig.exported && !sig.has_explicit_clauses
@@ -96,8 +121,19 @@ export File(
                     try stores.Push(Store(
                         source: edge.src_param,
                         target: edge.dst_param,
-                        field: -1,
+                        path: Whole,
                     ))
+                }
+            }
+            // A result from p can also hold any source declared into p.
+            var grew := true
+            for grew {
+                grew = false
+                for edge in &stores {
+                    if fmask[edge.target] && !fmask[edge.source] {
+                        fmask[edge.source] = true
+                        grew = true
+                    }
                 }
             }
         }
@@ -105,16 +141,17 @@ export File(
             typed.types.structs[decl_id].carrier {
             for _ in 0..typed.types.structs[decl_id].fields_len {
                 var row := List[bool].New(a)
-                try row.Resize(2 * pcount, false)
+                try row.Resize(fmask.Len(), false)
                 try result_fields.Push(row)
             }
         }
-        try summaries.Push(FuncSummary(inferred, from_mask: fmask, result_fields, stores))
-    }
-
-    var contexts := List[BodyContext].New(a)
-    for fi in 0..n_funcs {
-        try contexts.Push(try BuildContext(a, &prog.bodies[fi], &typed.types))
+        try summaries.Push(FuncSummary(
+            inferred,
+            referents,
+            from_mask: fmask,
+            result_fields,
+            stores,
+        ))
     }
 
     var changed := true
@@ -210,7 +247,12 @@ InspectPlace(body: &mir.Body, types: &check.TypeTable, place: mir.Place): PlaceP
     return PlaceProps(ty: cur_ty, saw_deref, through_shared)
 }
 
-BuildContext(a: &Arena, body: &mir.Body, types: &check.TypeTable): OutOfMemory!BodyContext from a {
+BuildContext(
+    a: &Arena,
+    body: &mir.Body,
+    types: &check.TypeTable,
+    referents: mut List[Referent],
+): OutOfMemory!BodyContext from a {
     n_blocks := body.blocks.Len()
     n_locals := body.locals.Len()
 
@@ -301,15 +343,30 @@ BuildContext(a: &Arena, body: &mir.Body, types: &check.TypeTable): OutOfMemory!B
             mutable: is_mut,
             place: mir.LocalPlace(1 + k),
             behind_deref: false,
+            referent_ty: if types.Get(loc.ty) is .Ref(
+                mutable: _,
+                elem,
+            ) { elem } else { check.TyError },
             span: loc.span,
         ))
     }
 
+    var behind_start := List[int].New(a)
     for k in 0..body.param_count {
+        try behind_start.Push(loans.Len())
         var inner := loans[k]
         inner.behind_deref = true
         try loans.Push(inner)
+        try referents.Push(Referent(param: k, ty: inner.referent_ty, field: -1))
+        if types.Get(body.locals[k + 1].ty) is .Ref(mutable: _, elem),
+            types.Get(elem) is .Struct(decl_id), types.structs[decl_id].carrier {
+            for field in 0..types.structs[decl_id].fields_len {
+                try loans.Push(inner)
+                try referents.Push(Referent(param: k, ty: elem, field))
+            }
+        }
     }
+    try behind_start.Push(loans.Len())
 
     var stmt_loan := List[List[int]].New(a)
     var stmt_site := List[List[int]].New(a)
@@ -335,6 +392,7 @@ BuildContext(a: &Arena, body: &mir.Body, types: &check.TypeTable): OutOfMemory!B
                             mutable,
                             place: ref_place,
                             behind_deref: props.saw_deref,
+                            referent_ty: props.ty,
                             span,
                         ))
                     }
@@ -373,6 +431,7 @@ BuildContext(a: &Arena, body: &mir.Body, types: &check.TypeTable): OutOfMemory!B
         field_slot_start,
         field_slot_len,
         loans,
+        behind_start,
         stmt_loan,
         stmt_site,
         term_site,
@@ -1404,6 +1463,7 @@ ReadPlaceLoans(
 }
 
 ReadValueLoans(
+    types: &check.TypeTable,
     body: &mir.Body,
     ctx: &BodyContext,
     st: &BlockState,
@@ -1415,7 +1475,11 @@ ReadValueLoans(
         ReadPlaceLoans(body, ctx, st, place, out_loans)
         return
     }
-    Behind(body, ctx, st, &st.held[place.local], StoreField(body, place), out_loans)
+    base := if types.Get(body.locals[place.local].ty) is .Ref(
+        mutable: _,
+        elem,
+    ) { elem } else { check.TyError }
+    Behind(body, ctx, st, &st.held[place.local], base, StoreField(body, place), out_loans)
 }
 
 // A load takes loans from the referenced value. An inferred call reads them after its stores.
@@ -1424,17 +1488,28 @@ Behind(
     ctx: &BodyContext,
     st: &BlockState,
     holders: &List[bool],
+    base: int,
     field: int,
     out_loans: mut List[bool],
 ) {
     for lid in 0..ctx.n_loans {
         if !(*holders)[lid] { continue }
         loan := &ctx.loans[lid]
+        narrow := field >= 0 && loan.referent_ty == base
         if loan.is_param {
-            out_loans[body.param_count + loan.param_idx] = true
+            p := loan.param_idx
+            UnionVec(out_loans, &st.field_held[ctx.n_field_slots + p])
+            start := ctx.behind_start[p]
+            if loan.behind_deref {
+                out_loans[lid] = true
+            } else if narrow && start + 1 + field < ctx.behind_start[p + 1] {
+                out_loans[start + 1 + field] = true
+            } else {
+                out_loans[start] = true
+            }
         } else if !loan.behind_deref {
             root := loan.place.local
-            if loan.place.proj_len == 0 && field >= 0 && field < ctx.field_slot_len[root] {
+            if loan.place.proj_len == 0 && narrow && field < ctx.field_slot_len[root] {
                 UnionVec(out_loans, &st.field_held[ctx.field_slot_start[root] + field])
             } else {
                 ReadPlaceLoans(body, ctx, st, loan.place, out_loans)
@@ -1481,7 +1556,7 @@ ProcessOperand(
                 }
             }
             if typed.types.IsCarrier(props.ty) {
-                ReadValueLoans(body, ctx, &st, place, out_loans)
+                ReadValueLoans(&typed.types, body, ctx, &st, place, out_loans)
             }
         }
         .Move(place) {
@@ -1529,7 +1604,7 @@ ProcessOperand(
                 }
             }
             if place.proj_len == 0 && typed.types.IsCarrier(props.ty) {
-                ReadValueLoans(body, ctx, &st, place, out_loans)
+                ReadValueLoans(&typed.types, body, ctx, &st, place, out_loans)
             }
             if place.proj_len == 0 && !props.saw_deref {
                 st.must_init[place.local] = false
@@ -1564,7 +1639,7 @@ ProcessOperand(
                 }
             }
             if typed.types.IsCarrier(props.ty) {
-                ReadValueLoans(body, ctx, &st, place, out_loans)
+                ReadValueLoans(&typed.types, body, ctx, &st, place, out_loans)
             }
         }
         _ {}
@@ -1577,20 +1652,96 @@ StoreField(body: &mir.Body, place: mir.Place): int {
     return -1
 }
 
-StoreTargets(
+WritePath(body: &mir.Body, place: mir.Place): StorePath {
+    field := StoreField(body, place)
+    if field < 0 { return Whole }
+    for proj in body.PlaceProjs(place)[2..] {
+        if proj is .Field(index) { return StorePath(field, inner: index) }
+    }
+    return StorePath(field, inner: -1)
+}
+
+ReborrowPath(
+    body: &mir.Body,
+    ctx: &BodyContext,
+    holders: &List[bool],
+    path: StorePath,
+): StorePath {
+    if path.field < 0 { return path }
+    var prefix := -1
+    for lid in 0..ctx.n_loans {
+        if !(*holders)[lid] { continue }
+        loan := &ctx.loans[lid]
+        if loan.is_param || !loan.behind_deref { continue }
+        field := StoreField(body, loan.place)
+        if field < 0 { continue }
+        if prefix >= 0 && prefix != field { return Whole }
+        prefix = field
+    }
+    if prefix < 0 { return path }
+    return StorePath(field: prefix, inner: path.field)
+}
+
+// An into clause reaches every writable carrier below its argument.
+// A field index is relative to the carrier at that step of the walk.
+CallStoreTargets(
     a: &Arena,
     body: &mir.Body,
     ctx: &BodyContext,
+    types: &check.TypeTable,
     st: &BlockState,
     holders: &List[bool],
-    field: int,
-): OutOfMemory!List[bool] from a {
-    var targets := List[bool].New(a)
-    try targets.Resize(ctx.n_loans, false)
-    Behind(body, ctx, st, holders, field, mut targets)
-    for param in 0..body.param_count {
-        if (*holders)[param] || (*holders)[body.param_count + param] {
-            UnionVec(mut targets, &st.field_held[ctx.n_field_slots + param])
+    path: StorePath,
+): OutOfMemory!List[WriteTarget] from a {
+    var targets := List[WriteTarget].New(a)
+    var seen := List[bool].New(a)
+    try seen.Resize(ctx.n_loans, false)
+    var queue := List[WriteTarget].New(a)
+    initial := ReborrowPath(body, ctx, holders, path)
+    // A reborrow can reach the whole concrete root. Parameter summaries still
+    // describe the selected fields relative to the caller's argument.
+    var reborrowed := false
+    for lid in 0..ctx.n_loans {
+        if (*holders)[lid] && !ctx.loans[lid].is_param && ctx.loans[lid].behind_deref {
+            reborrowed = true
+            break
+        }
+    }
+    for lid in 0..ctx.n_loans {
+        if !(*holders)[lid] { continue }
+        seen[lid] = true
+        selection := if reborrowed && !ctx.loans[lid].is_param { Whole } else { initial }
+        try queue.Push(WriteTarget(loan: lid, path: selection))
+    }
+    var i := 0
+    for i < queue.Len() {
+        target := queue[i]
+        i += 1
+        loan := &ctx.loans[target.loan]
+        if loan.is_param {
+            try targets.Push(target)
+            continue
+        }
+        if loan.behind_deref || !loan.mutable { continue }
+        root := loan.place.local
+        field := target.path.field
+        var next_path := Whole
+        var slot := FieldSlot(body, ctx, loan.place)
+        if loan.place.proj_len == 0 && field >= 0 && field < ctx.field_slot_len[root] {
+            slot = some(ctx.field_slot_start[root] + field)
+            if target.path.inner >= 0, types.Get(body.locals[root].ty) is .Struct(decl_id) {
+                ty := types.field_infos[types.structs[decl_id].fields_start + field].ty
+                if types.Get(ty) is .Ref(mutable: _, elem: _) {
+                    next_path = StorePath(field: target.path.inner, inner: -1)
+                }
+            }
+        }
+        if next_path.field < 0 { try targets.Push(target) }
+        held := if f := slot { &st.field_held[f] } else { &st.held[root] }
+        for next in 0..ctx.n_loans {
+            if seen[next] || !(*held)[next] || !ctx.loans[next].mutable { continue }
+            seen[next] = true
+            try queue.Push(WriteTarget(loan: next, path: next_path))
         }
     }
     return targets
@@ -1599,9 +1750,8 @@ StoreTargets(
 RecordStoreThroughLoans(
     body: &mir.Body,
     ctx: &BodyContext,
-    field: int,
     st: mut BlockState,
-    target_loans: &List[bool],
+    targets: &List[WriteTarget],
     value_loans: &List[bool],
     summaries: mut List[FuncSummary],
     fi: int,
@@ -1610,9 +1760,9 @@ RecordStoreThroughLoans(
     diags: mut diag.DiagList,
 ): OutOfMemory!bool {
     var summary_changed := false
-    for tid in 0..ctx.n_loans {
-        if !(*target_loans)[tid] { continue }
-        tloan := &ctx.loans[tid]
+    for write in targets {
+        path := write.path
+        tloan := &ctx.loans[write.loan]
         root := tloan.place.local
         for vid in 0..ctx.n_loans {
             if !(*value_loans)[vid] { continue }
@@ -1621,10 +1771,12 @@ RecordStoreThroughLoans(
                 st.field_held[ctx.n_field_slots + tloan.param_idx][vid] = true
                 if vloan.is_param {
                     var known := false
-                    target := if summaries[fi].inferred { tid } else { tloan.param_idx }
+                    target := tloan.param_idx
+                    source := if summaries[fi].inferred { vid } else { vloan.param_idx }
                     for edge in &summaries[fi].stores {
-                        if edge.source == vloan.param_idx && edge.target == target &&
-                            (edge.field < 0 || edge.field == field) {
+                        if edge.source == source && edge.target == target &&
+                            (edge.path.field < 0 || (edge.path.field == path.field &&
+                                (edge.path.inner < 0 || edge.path.inner == path.inner))) {
                             known = true
                             break
                         }
@@ -1632,9 +1784,9 @@ RecordStoreThroughLoans(
                     if known { continue }
                     if summaries[fi].inferred {
                         try summaries[fi].stores.Push(Store(
-                            source: vloan.param_idx,
-                            target: tid,
-                            field,
+                            source,
+                            target,
+                            path,
                         ))
                         summary_changed = true
                     } else if emit {
@@ -1661,7 +1813,7 @@ RecordStoreThroughLoans(
                 st.field_held[slot][vid] = true
             } else {
                 for f in 0..ctx.field_slot_len[root] {
-                    if field < 0 || f == field {
+                    if path.field < 0 || f == path.field {
                         st.field_held[ctx.field_slot_start[root] + f][vid] = true
                     }
                 }
@@ -2058,30 +2210,36 @@ TransferStmt(
                     var target_loans := List[bool].New(a)
                     try target_loans.Resize(ctx.n_loans, false)
                     ReadPlaceLoans(body, ctx, &st, place, mut target_loans)
-                    var field := StoreField(body, place)
+                    path := ReborrowPath(body, ctx, &target_loans, WritePath(body, place))
+                    var base := dloc.ty
                     var crossed := false
+                    var field := -1
                     for proj in body.PlaceProjs(place) {
                         if proj is .Deref {
                             if crossed {
-                                target_loans = try StoreTargets(
-                                    a,
-                                    body,
-                                    ctx,
-                                    &st,
-                                    &target_loans,
-                                    field,
-                                )
+                                var next := List[bool].New(a)
+                                try next.Resize(ctx.n_loans, false)
+                                Behind(body, ctx, &st, &target_loans, base, field, mut next)
+                                target_loans = next
                             }
+                            if typed.types.Get(base) is .Ref(mutable: _, elem) { base = elem }
+                            field = -1
                             crossed = true
+                        } else if crossed, proj is .Field(index), field < 0 {
+                            field = index
                         }
                     }
-                    if body.locals[place.local].kind != .Param { field = -1 }
+                    var targets := List[WriteTarget].New(a)
+                    for lid in 0..ctx.n_loans {
+                        if !target_loans[lid] { continue }
+                        selection := if ctx.loans[lid].is_param { path } else { Whole }
+                        try targets.Push(WriteTarget(loan: lid, path: selection))
+                    }
                     if try RecordStoreThroughLoans(
                         body,
                         ctx,
-                        field,
                         st,
-                        &target_loans,
+                        &targets,
                         &rv_loans,
                         summaries,
                         fi,
@@ -2197,6 +2355,95 @@ TransferStmt(
     return summary_changed
 }
 
+ApplyCallStores(
+    a: &Arena,
+    types: &check.TypeTable,
+    body: &mir.Body,
+    ctx: &BodyContext,
+    st: mut BlockState,
+    arg_loans: mut List[List[bool]],
+    summaries: mut List[FuncSummary],
+    fi: int,
+    callee: int,
+    span: load.Span,
+    emit: bool,
+    diags: mut diag.DiagList,
+): OutOfMemory!bool {
+    if summaries[callee].stores.Len() == 0 { return false }
+    // In a recursive call inference may append stores to this same summary.
+    n_stores := summaries[callee].stores.Len()
+    n_args := arg_loans.Len()
+    var added := List[List[bool]].New(a)
+    var applied := List[List[bool]].New(a)
+    for _ in 0..n_args {
+        var row := List[bool].New(a)
+        try row.Resize(ctx.n_loans, false)
+        try added.Push(row)
+    }
+    for _ in 0..n_stores {
+        var row := List[bool].New(a)
+        try row.Resize(ctx.n_loans, false)
+        try applied.Push(row)
+    }
+    var pending := List[bool].New(a)
+    try pending.Resize(ctx.n_loans, false)
+    var summary_changed := false
+    var changed := true
+    for changed {
+        changed = false
+        for i in 0..n_stores {
+            edge := summaries[callee].stores[i]
+            var param := edge.source
+            if edge.source < n_args {
+                CopyVec(mut pending, &arg_loans[param])
+            } else {
+                origin := summaries[callee].referents[edge.source - n_args]
+                param = origin.param
+                ClearBoolList(mut pending)
+                Behind(body, ctx, &st, &arg_loans[param], origin.ty, origin.field, mut pending)
+            }
+            // Read the original argument plus stores already made by this call.
+            UnionVec(mut pending, &added[param])
+            for lid in 0..ctx.n_loans {
+                if applied[i][lid] { pending[lid] = false }
+                if pending[lid] {
+                    applied[i][lid] = true
+                    added[edge.target][lid] = true
+                }
+            }
+            if !AnyTrue(&pending) { continue }
+            changed = true
+            targets := try CallStoreTargets(
+                a,
+                body,
+                ctx,
+                types,
+                &st,
+                &arg_loans[edge.target],
+                edge.path,
+            )
+            if try RecordStoreThroughLoans(
+                body,
+                ctx,
+                st,
+                &targets,
+                &pending,
+                summaries,
+                fi,
+                span,
+                emit,
+                diags,
+            ) {
+                summary_changed = true
+            }
+        }
+    }
+    for p in 0..n_args {
+        UnionVec(mut arg_loans[p], &added[p])
+    }
+    return summary_changed
+}
+
 TransferTerm(
     a: &Arena,
     res: &resolve.Resolution,
@@ -2298,53 +2545,39 @@ TransferTerm(
             }
 
             callee_fi := res.symbols[callee_sym].decl_index
-            // Recursion may extend the caller's own store list during this traversal.
-            var stores := List[Store].New(a)
-            try stores.Extend(summaries[callee_fi].stores[..])
-            for edge in &stores {
-                indirect := edge.target >= args_len
-                var targets := if indirect {
-                    try StoreTargets(
-                        a,
-                        body,
-                        ctx,
-                        &st,
-                        &arg_loans[edge.target - args_len],
-                        edge.field,
-                    )
-                } else {
-                    List[bool].New(a)
-                }
-                target := if indirect { &targets } else { &arg_loans[edge.target] }
-                if try RecordStoreThroughLoans(
-                    body,
-                    ctx,
-                    if indirect { -1 } else { edge.field },
-                    st,
-                    target,
-                    &arg_loans[edge.source],
-                    summaries,
-                    fi,
-                    span,
-                    emit,
-                    diags,
-                ) {
-                    summary_changed = true
-                }
-            }
+            summary_changed = try ApplyCallStores(
+                a,
+                &typed.types,
+                body,
+                ctx,
+                st,
+                mut arg_loans,
+                summaries,
+                fi,
+                callee_fi,
+                span,
+                emit,
+                diags,
+            )
 
             if dplace := dest {
                 var res_loans := List[bool].New(a)
                 try res_loans.Resize(ctx.n_loans, false)
-                for p in 0..args_len {
-                    if summaries[callee_fi].from_mask[args_len + p] {
-                        var inner := List[bool].New(a)
+                for origin in &summaries[callee_fi].referents {
+                    var inner := List[bool].New(a)
+                    if summaries[callee_fi].from_mask[arg_loans.Len()] {
                         try inner.Resize(ctx.n_loans, false)
-                        Behind(body, ctx, &st, &arg_loans[p], -1, mut inner)
-                        try arg_loans.Push(inner)
-                    } else {
-                        try arg_loans.Push(List[bool].New(a))
+                        Behind(
+                            body,
+                            ctx,
+                            &st,
+                            &arg_loans[origin.param],
+                            origin.ty,
+                            origin.field,
+                            mut inner,
+                        )
                     }
+                    try arg_loans.Push(inner)
                 }
                 for p in 0..arg_loans.Len() {
                     if summaries[callee_fi].from_mask[p] {
@@ -2594,6 +2827,125 @@ test "field sources survive calls, indirect reads, and targeted stores" (sys: &S
         "struct Pair {\n    a: &int\n    b: &int\n}\nF(): int {\n    var x := 1\n    y := 2\n    var p := Pair(a: &x, b: &y)\n    q := mut p\n    q.a = &y\n    x = 3\n    return *p.b\n}\n",
     )
     Assert(merged.Len() == 1 && merged.Items()[0].code == "E0502")
+}
+
+test "calls propagate into stores through mutable reference chains" (sys: &System) {
+    for src in [
+        "export Set(a: mut mut &int, v: &int into a) { **a = v }\nF(p: &int): &int {\n    x := 1\n    var q := p\n    var r := mut q\n    Set(mut r, &x)\n    return q\n}\n",
+        "Set(a: mut mut mut &int, v: &int) { ***a = v }\nForward(a: mut mut mut &int, v: &int) { Set(a, v) }\nF(p: &int): &int {\n    x := 1\n    var q := p\n    var r := mut q\n    var s := mut r\n    Forward(mut s, &x)\n    return q\n}\n",
+        "Save(s: &&int into d, d: mut &int) { *d = *s }\nF(p: &int): &int {\n    x := 1\n    var dest := &x\n    Save(&p, mut dest)\n    return dest\n}\n",
+    ] {
+        diags := try RunPipeline(sys.arena, src)
+        Assert(diags.Len() == 1 && diags.Items()[0].code == "E0603")
+        Assert(diags.EarliestPhase() is some(.Flow))
+    }
+}
+
+test "stores propagate between arguments regardless of their order" (sys: &System) {
+    for src in [
+        "Set(a: mut &int, b: mut &int, v: &int) {\n    *a = *b\n    *b = v\n}\nF(p: &int): &int {\n    var a := p\n    var b := p\n    x := 1\n    Set(mut a, mut b, &x)\n    return a\n}\n",
+        "Set(a: mut &int, b: mut &int, v: &int) {\n    *b = *a\n    *a = v\n}\nF(p: &int): &int {\n    var a := p\n    var b := p\n    x := 1\n    Set(mut a, mut b, &x)\n    return b\n}\n",
+    ] {
+        diags := try RunPipeline(sys.arena, src)
+        Assert(diags.Len() == 1 && diags.Items()[0].code == "E0603")
+        Assert(diags.EarliestPhase() is some(.Flow))
+    }
+}
+
+test "inferred stores and returns keep the selected referent" (sys: &System) {
+    for src in [
+        "Save(s: &&int, d: mut &int) { *d = *s }\nF(p: &int): &int {\n    cell := p\n    var dest := p\n    Save(&cell, mut dest)\n    return dest\n}\n",
+        "struct Pair {\n    a: &int\n    b: &int\n}\nSelect(s: &Pair): &int { return s.b }\nForward(s: &Pair): &int { return Select(s) }\nF(p: &int): &int {\n    x := 1\n    pair := Pair(a: &x, b: p)\n    return Forward(&pair)\n}\n",
+        "struct Pair {\n    a: &int\n    b: &int\n}\nSave(s: &Pair, d: mut &int) { *d = s.b }\nF(p: &int): &int {\n    x := 1\n    pair := Pair(a: &x, b: p)\n    var dest := p\n    Save(&pair, mut dest)\n    return dest\n}\n",
+    ] {
+        diags := try RunPipeline(sys.arena, src)
+        Assert(!diags.HasErrors())
+    }
+}
+
+test "a shared step blocks mutable match bindings" (sys: &System) {
+    for src in [
+        "enum E {\n    A(v: int)\n}\nF(e: mut &E) { match e { .A(v) { _ = v } } }\n",
+        "enum E {\n    A(v: int)\n}\nF(e: mut mut &E) { match *e { .A(v) { _ = v } } }\n",
+    ] {
+        diags := try RunPipeline(sys.arena, src)
+        Assert(diags.Len() == 1 && diags.Items()[0].code == "E0507")
+        Assert(diags.EarliestPhase() is some(.Flow))
+    }
+}
+
+test "nested stores preserve the selected field at both levels" (sys: &System) {
+    escaped := try RunPipeline(
+        sys.arena,
+        "struct Pair {\n    a: &int\n    b: &int\n}\nstruct Outer {\n    r: mut Pair\n    x: int\n}\nSet(p: mut Outer, v: &int) {\n    p.r.b = v\n}\nF(p: &int): &int {\n    x := 1\n    var q := Pair(a: p, b: p)\n    var h := Outer(r: mut q, x: 1)\n    Set(mut h, &x)\n    return q.b\n}\n",
+    )
+    Assert(escaped.Len() == 1 && escaped.Items()[0].code == "E0603")
+    disjoint := try RunPipeline(
+        sys.arena,
+        "struct Pair {\n    a: &int\n    b: &int\n}\nstruct Outer {\n    r: mut Pair\n    x: int\n}\nSet(p: mut Outer, v: &int) {\n    p.r.b = v\n}\nF(p: &int): &int {\n    x := 1\n    var q := Pair(a: p, b: p)\n    var h := Outer(r: mut q, x: 1)\n    Set(mut h, &x)\n    return q.a\n}\n",
+    )
+    Assert(!disjoint.HasErrors())
+}
+
+test "a reborrowed call target reaches the whole local" (sys: &System) {
+    for src in [
+        "struct Pair {\n    a: &int\n    b: &int\n}\nSet(q: mut Pair, v: &int) { q.a = v }\nF(p: &int): &int {\n    x := 1\n    var q := Pair(a: p, b: p)\n    r := mut q\n    Set(mut *r, &x)\n    return q.b\n}\n",
+        "struct Pair {\n a: &int\n b: &int\n}\nstruct Outer {\n r: mut Pair\n x: int\n}\nSet(p: mut Outer, v:&int) { p.r.a = v }\nF(p:&int): &int {\n x := 1\n var q := Pair(a:p,b:p)\n var o := Outer(r:mut q,x:1)\n a := mut o\n Set(mut *a, &x)\n return q.b\n}\n",
+        "struct Pair {\n    a: &int\n    b: &int\n}\nSet(q: mut Pair, v: &int) { q.a = v }\nF(p: &int): &int {\n    x := 1\n    var q := Pair(a: p, b: p)\n    r := mut q\n    Set(r, &x)\n    return q.b\n}\n",
+    ] {
+        diags := try RunPipeline(sys.arena, src)
+        Assert(diags.Len() == 1 && diags.Items()[0].code == "E0603")
+        Assert(diags.EarliestPhase() is some(.Flow))
+    }
+    direct := try RunPipeline(
+        sys.arena,
+        "struct Pair {\n    a: &int\n    b: &int\n}\nSet(q: mut Pair, v: &int) { q.a = v }\nF(p: &int): &int {\n    x := 1\n    var q := Pair(a: p, b: p)\n    Set(mut q, &x)\n    return q.b\n}\n",
+    )
+    Assert(!direct.HasErrors())
+}
+
+test "reading through a call result keeps intermediate projections in place" (sys: &System) {
+    for src in [
+        "struct Box {\n    r: mut int\n    n: int\n}\nId(o: &Box): &Box { return o }\nRead(o: &Box): int { return *Id(o).r }\n",
+        "struct Pair {\n    a: int\n    b: int\n}\nstruct Box {\n    r: mut Pair\n    n: int\n}\nId(o: &Box): &Box { return o }\nRead(o: &Box): int { return Id(o).r.b }\n",
+    ] {
+        diags := try RunPipeline(sys.arena, src)
+        Assert(!diags.HasErrors())
+    }
+}
+
+test "a projected reborrow and a later read retain stored sources" (sys: &System) {
+    for src in [
+        "struct Pair {\n    a: &int\n    b: &int\n}\nstruct Outer {\n    r: Pair\n    x: int\n}\nSelect(p: &Pair): &int { return p.b }\nGet(p: &Outer): &int { return Select(&p.r) }\nF(p: &int): &int {\n    x := 1\n    var q := Pair(a: p, b: &x)\n    h := Outer(r: q, x: 1)\n    return Get(&h)\n}\n",
+        "struct Pair {\n    a: &int\n    b: &int\n}\nstruct Outer {\n    r: Pair\n    x: int\n}\nSelect(p: &Pair): &int { return p.b }\nGet(p: &Outer, d: mut &int) { *d = Select(&p.r) }\nF(p: &int): &int {\n    x := 1\n    var q := Pair(a: p, b: &x)\n    h := Outer(r: q, x: 1)\n    var d := p\n    Get(&h,mut d)\n    return d\n}\n",
+        "struct Pair {\n    a: &int\n    b: &int\n}\nPut(a: mut Pair, v: &int): &int {\n    a.a = v\n    return a.b\n}\nF(p: &int): &int {\n    x := 1\n    var q := Pair(a: p, b: p)\n    return Put(mut q, &x)\n}\n",
+    ] {
+        diags := try RunPipeline(sys.arena, src)
+        Assert(diags.Len() == 1 && diags.Items()[0].code == "E0603")
+    }
+    conflict := try RunPipeline(
+        sys.arena,
+        "struct Pair {\n    a: &int\n    b: &int\n}\nPut(a: mut Pair, v: &int): &int {\n    a.a = v\n    return a.b\n}\nF(p: &int): int {\n    var x := 1\n    var q := Pair(a: p, b: p)\n    r := Put(mut q, &x)\n    x = 2\n    return *r\n}\n",
+    )
+    Assert(conflict.Len() == 1 && conflict.Items()[0].code == "E0502")
+    before := try RunPipeline(
+        sys.arena,
+        "struct Pair {\n    a: &int\n    b: &int\n}\nPut(a: mut Pair, v: &int): &int {\n    r := a.b\n    a.a = v\n    return r\n}\nF(p: &int): &int {\n    x := 1\n    var q := Pair(a: p, b: p)\n    return Put(mut q, &x)\n}\n",
+    )
+    Assert(!before.HasErrors())
+}
+
+test "two fields with the same undeclared flow produce one report" (sys: &System) {
+    result := try RunPipeline(
+        sys.arena,
+        "export struct Pair {\n    export a: &int\n    export b: &int\n}\nexport Wrapper(s: &Pair, t: &int): Pair from t { return Pair(a: s.a, b: s.b) }\n",
+    )
+    Assert(result.Len() == 1 && result.Items()[0].code == "E0602")
+    stored := try RunPipeline(
+        sys.arena,
+        "export struct Pair {\n    export a: &int\n    export b: &int\n}\nexport Wrapper(s: &Pair, d: mut Pair) { *d = Pair(a: s.a, b: s.b) }\n",
+    )
+    Assert(stored.Len() == 1 && stored.Items()[0].code == "E0604")
 }
 
 test "MIR borrow checker enforces moves, linear values, loan conflicts, and flows" (sys: &System) {
